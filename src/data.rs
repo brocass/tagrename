@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::asf;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
@@ -804,8 +805,163 @@ fn id3v2_text(body: &[u8]) -> Option<String> {
     Some(text)
 }
 
+/// Build a row from ASF/WMA metadata. Lofty cannot read ASF, so these files
+/// would otherwise be silently dropped by the folder scanner.
+fn read_asf_file(path: &Path, info: asf::Info) -> MusicFile {
+    fn first(a: String, b: String) -> String {
+        if a.is_empty() { b } else { a }
+    }
+    fn split_pair(raw: &str) -> (String, String) {
+        match raw.split_once('/') {
+            Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+            None => (raw.trim().to_string(), String::new()),
+        }
+    }
+
+    let item = |names: &[&str]| -> String {
+        for name in names {
+            if let Some(value) = info.items.get(*name) {
+                if !value.is_empty() {
+                    return value.clone();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let content = &info.content;
+    let mut fields = TagFields::default();
+    fields.title = first(content[0].clone(), item(&["Title", "WM/Title"]));
+    fields.artist = first(
+        content[1].clone(),
+        item(&["artist", "Artist", "Author", "WM/Author"]),
+    );
+    fields.copyright = first(content[2].clone(), item(&["Copyright", "WM/Copyright"]));
+    fields.comment = first(
+        content[3].clone(),
+        item(&["Description", "Comment", "WM/Description"]),
+    );
+    fields.rating = first(content[4].clone(), item(&["Rating", "WM/Rating"]));
+    fields.album = item(&["album", "Album", "WM/AlbumTitle"]);
+    fields.album_artist = item(&["album_artist", "AlbumArtist", "WM/AlbumArtist"]);
+    fields.year = trim_year(&item(&["date", "Year", "WM/Year", "Original Year"]));
+    fields.genre = item(&["genre", "Genre", "WM/Genre"]);
+
+    let track_raw = item(&["track", "Track", "WM/TrackNumber", "WM/Track"]);
+    (fields.track, fields.track_total) = split_pair(&track_raw);
+    if fields.track_total.is_empty() {
+        fields.track_total = item(&["TrackTotal", "WM/TrackTotal"]);
+    }
+    let disc_raw = item(&["disc", "Disc", "WM/PartOfSet"]);
+    (fields.disc, fields.disc_total) = split_pair(&disc_raw);
+    if fields.disc_total.is_empty() {
+        fields.disc_total = item(&["DiscTotal", "WM/DiscTotal"]);
+    }
+
+    fields.bpm = item(&["tempo", "BPM", "BeatsPerMinute", "WM/BeatsPerMinute"]);
+    fields.mood = item(&["Mood", "WM/Mood"]);
+    fields.lyrics = item(&["Lyrics", "WM/Lyrics"]);
+    fields.composer = item(&["composer", "Composer", "WM/Composer"]);
+    fields.orig_artist = item(&["OriginalArtist", "WM/OriginalArtist"]);
+    fields.url = item(&["URL", "WM/URL"]);
+    fields.encoded_by = item(&["encoded_by", "EncodedBy", "WM/EncodedBy"]);
+    fields.conductor = item(&["Conductor", "WM/Conductor"]);
+    fields.lyricist = item(&["Lyricist", "WM/Lyricist"]);
+    fields.label = item(&["publisher", "Label", "WM/Publisher"]);
+    fields.remixed_by = item(&["Remixer", "WM/Remixer"]);
+    fields.isrc = item(&["ISRC", "WM/ISRC"]);
+    fields.catalog = item(&["CatalogNumber", "WM/CatalogNumber"]);
+    fields.initial_key = item(&["InitialKey", "WM/InitialKey"]);
+    fields.orig_lyricist = item(&["WM/OriginalLyricist"]);
+    fields.radio_name = item(&["WM/InternetRadioStationName"]);
+    fields.file_page = item(&["WM/AudioFileUrl"]);
+    fields.artist_page = item(&["WM/TrackArtistURL"]);
+    fields.source_page = item(&["WM/AudioSourceURL"]);
+    fields.radio_page = item(&["WM/RadioStationURL"]);
+    fields.buy_page = item(&["WM/PaymentURL"]);
+    fields.grouping = item(&["WM/ContentGroupDescription", "Grouping"]);
+    fields.subtitle = item(&["WM/SubTitle", "Subtitle"]);
+    fields.release_time = item(&["Original Date", "ReleaseTime", "WM/ReleaseTime"]);
+    fields.podcast_category = item(&["WM/PodcastSeriesCategory"]);
+    fields.podcast_description = item(&["WM/PodcastDescription"]);
+    fields.podcast_id = item(&["WM/PodcastGlobalUniqueId"]);
+    fields.podcast_url = item(&["WM/PodcastURL"]);
+    fields.show_title = item(&["WM/ShowName"]);
+    fields.episode_id = item(&["WM/Description"]);
+    fields.season_number = item(&["WM/SeasonNumber", "SeasonNumber"]);
+    fields.episode_number = item(&["WM/EpisodeNumber", "EpisodeNumber"]);
+    fields.sort_title = item(&["WM/TrackTitleSortOrder"]);
+    fields.sort_artist = item(&["WM/TrackArtistSortOrder"]);
+    fields.sort_album_artist = item(&["WM/AlbumArtistSortOrder"]);
+    fields.sort_album = item(&["WM/AlbumTitleSortOrder"]);
+    fields.sort_composer = item(&["WM/ComposerSortOrder"]);
+    fields.sort_show = item(&["WM/ShowNameSortOrder"]);
+    fields.mb_album_type = item(&["MusicBrainz Album Type", "musicbrainz album type"]);
+    fields.mb_album_artist_id = item(&["MusicBrainz Album Artist Id", "musicbrainz album artist id"]);
+    fields.mb_album_id = item(&["MusicBrainz Album Id", "musicbrainz album id"]);
+    fields.mb_album_status = item(&["MusicBrainz Album Status", "musicbrainz album status"]);
+    fields.mb_artist_id = item(&["MusicBrainz Artist Id", "musicbrainz artist id"]);
+    fields.mb_recording_id = item(&["MusicBrainz Track Id", "musicbrainz track id"]);
+    fields.mb_track_id = fields.mb_recording_id.clone();
+    fields.mb_release_group_id = item(&[
+        "MusicBrainz Release Group Id",
+        "musicbrainz release group id",
+    ]);
+    fields.mb_release_track_id = item(&[
+        "MusicBrainz Release Track Id",
+        "musicbrainz release track id",
+    ]);
+    fields.mb_work_id = item(&["MusicBrainz Work Id", "musicbrainz work id"]);
+    fields.rg_track_gain = item(&["replaygain_track_gain"]);
+    fields.rg_track_peak = item(&["replaygain_track_peak"]);
+    fields.rg_album_gain = item(&["replaygain_album_gain"]);
+    fields.rg_album_peak = item(&["replaygain_album_peak"]);
+    let compilation = item(&["Compilation", "WM/Compilation"]);
+    fields.compilation = if compilation.is_empty() {
+        None
+    } else {
+        Some(compilation == "1" || compilation.eq_ignore_ascii_case("true"))
+    };
+
+    let meta = std::fs::metadata(path).ok();
+    let modified_secs = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let is_vbr = info
+        .items
+        .get("IsVBR")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    MusicFile {
+        path: path.to_path_buf(),
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        is_dir: false,
+        tag_kind: "WMA".into(),
+        fields,
+        duration_secs: info.duration_secs,
+        bitrate_kbps: info.bitrate_kbps,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bit_depth: None,
+        size_bytes: meta.map(|m| m.len()).unwrap_or(0),
+        modified_secs,
+        is_vbr,
+        cover: None,
+    }
+}
+
 /// Read one file's tags and properties with lofty.
 pub fn read_file(path: &Path) -> Option<MusicFile> {
+    if let Some(info) = asf::read(path) {
+        return Some(read_asf_file(path, info));
+    }
     let tagged: TaggedFile = Probe::open(path).ok()?.read().ok()?;
     let props = tagged.properties();
     let duration_secs = props.duration().as_secs_f64();
@@ -1029,7 +1185,222 @@ fn write_id3v2_user_text(path: &Path, items: &[(&str, &String, bool)]) -> Result
     mpeg.save_to_path(path, WriteOptions::new()).map_err(|e| e.to_string())
 }
 
+/// Write checked fields into an ASF/WMA file. ASF uses UTF-16 name/value
+/// attributes, so the field mapping lives here instead of going through
+/// lofty (which cannot read the container at all).
+fn save_asf(path: &Path, fields: &TagFields, checked: &[Field]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let mut updates: BTreeMap<String, String> = BTreeMap::new();
+    let has = |f: Field| checked.contains(&f);
+    let mut put = |names: &[&str], value: String| {
+        for name in names {
+            updates.insert((*name).to_string(), value.clone());
+        }
+    };
+    let digits = |s: &str| leading_digits(s).unwrap_or_default();
+
+    if has(Field::Title) {
+        put(&["Title", "WM/Title"], fields.title.clone());
+    }
+    if has(Field::Artist) {
+        put(
+            &["Author", "artist", "Artist", "WM/Author"],
+            fields.artist.clone(),
+        );
+    }
+    if has(Field::Album) {
+        put(
+            &["album", "Album", "WM/AlbumTitle"],
+            fields.album.clone(),
+        );
+    }
+    if has(Field::AlbumArtist) {
+        put(
+            &["album_artist", "AlbumArtist", "WM/AlbumArtist"],
+            fields.album_artist.clone(),
+        );
+    }
+    if has(Field::Year) {
+        let year = trim_year(&fields.year);
+        put(&["date", "Year", "WM/Year"], year);
+    }
+    if has(Field::Genre) {
+        put(&["genre", "Genre", "WM/Genre"], fields.genre.clone());
+    }
+    if has(Field::Comment) {
+        put(
+            &["Description", "Comment", "WM/Description"],
+            fields.comment.clone(),
+        );
+    }
+    if has(Field::Track) || has(Field::TrackTotal) {
+        let number = digits(&fields.track);
+        let total = digits(&fields.track_total);
+        let value = if total.is_empty() {
+            number
+        } else {
+            format!("{number}/{total}")
+        };
+        put(&["track", "Track", "WM/TrackNumber", "WM/Track"], value);
+        put(&["TrackTotal", "WM/TrackTotal"], total);
+    }
+    if has(Field::Disc) || has(Field::DiscTotal) {
+        let number = digits(&fields.disc);
+        let total = digits(&fields.disc_total);
+        let value = if total.is_empty() {
+            number
+        } else {
+            format!("{number}/{total}")
+        };
+        put(&["disc", "Disc", "WM/PartOfSet"], value);
+        put(&["DiscTotal", "WM/DiscTotal"], total);
+    }
+    if has(Field::Bpm) {
+        put(
+            &["tempo", "BPM", "BeatsPerMinute", "WM/BeatsPerMinute"],
+            digits(&fields.bpm),
+        );
+    }
+    if has(Field::Mood) {
+        put(&["Mood", "WM/Mood"], fields.mood.clone());
+    }
+    if has(Field::Rating) {
+        put(&["Rating", "WM/Rating"], fields.rating.clone());
+    }
+    if has(Field::Lyrics) {
+        put(&["Lyrics", "WM/Lyrics"], fields.lyrics.clone());
+    }
+    if has(Field::Composer) {
+        put(
+            &["composer", "Composer", "WM/Composer"],
+            fields.composer.clone(),
+        );
+    }
+    if has(Field::OrigArtist) {
+        put(
+            &["OriginalArtist", "WM/OriginalArtist"],
+            fields.orig_artist.clone(),
+        );
+    }
+    if has(Field::Copyright) {
+        put(&["Copyright", "WM/Copyright"], fields.copyright.clone());
+    }
+    if has(Field::Url) {
+        put(&["URL", "WM/URL"], fields.url.clone());
+    }
+    if has(Field::EncodedBy) {
+        put(
+            &["encoded_by", "EncodedBy", "WM/EncodedBy"],
+            fields.encoded_by.clone(),
+        );
+    }
+    if has(Field::Conductor) {
+        put(&["Conductor", "WM/Conductor"], fields.conductor.clone());
+    }
+    if has(Field::Lyricist) {
+        put(&["Lyricist", "WM/Lyricist"], fields.lyricist.clone());
+    }
+    if has(Field::Label) {
+        put(
+            &["publisher", "Label", "WM/Publisher"],
+            fields.label.clone(),
+        );
+    }
+    if has(Field::RemixedBy) {
+        put(&["Remixer", "WM/Remixer"], fields.remixed_by.clone());
+    }
+    if has(Field::Isrc) {
+        put(&["ISRC", "WM/ISRC"], fields.isrc.clone());
+    }
+    if has(Field::Catalog) {
+        put(
+            &["CatalogNumber", "WM/CatalogNumber"],
+            fields.catalog.clone(),
+        );
+    }
+    if has(Field::InitialKey) {
+        put(
+            &["InitialKey", "WM/InitialKey"],
+            fields.initial_key.clone(),
+        );
+    }
+    for (field, names) in [
+        (Field::OrigLyricist, &["WM/OriginalLyricist"][..]),
+        (Field::RadioName, &["WM/InternetRadioStationName"][..]),
+        (Field::FilePage, &["WM/AudioFileUrl"][..]),
+        (Field::ArtistPage, &["WM/TrackArtistURL"][..]),
+        (Field::SourcePage, &["WM/AudioSourceURL"][..]),
+        (Field::RadioPage, &["WM/RadioStationURL"][..]),
+        (Field::BuyPage, &["WM/PaymentURL"][..]),
+        (Field::Grouping, &["WM/ContentGroupDescription", "Grouping"][..]),
+        (Field::Subtitle, &["WM/SubTitle", "Subtitle"][..]),
+        (Field::ReleaseTime, &["Original Date", "ReleaseTime", "WM/ReleaseTime"][..]),
+        (Field::PodcastCategory, &["WM/PodcastSeriesCategory"][..]),
+        (Field::PodcastDescription, &["WM/PodcastDescription"][..]),
+        (Field::PodcastId, &["WM/PodcastGlobalUniqueId"][..]),
+        (Field::PodcastUrl, &["WM/PodcastURL"][..]),
+        (Field::ShowTitle, &["WM/ShowName"][..]),
+        (Field::EpisodeId, &["WM/Description"][..]),
+        (Field::SeasonNumber, &["WM/SeasonNumber", "SeasonNumber"][..]),
+        (Field::EpisodeNumber, &["WM/EpisodeNumber", "EpisodeNumber"][..]),
+        (Field::SortTitle, &["WM/TrackTitleSortOrder"][..]),
+        (Field::SortArtist, &["WM/TrackArtistSortOrder"][..]),
+        (Field::SortAlbumArtist, &["WM/AlbumArtistSortOrder"][..]),
+        (Field::SortAlbum, &["WM/AlbumTitleSortOrder"][..]),
+        (Field::SortComposer, &["WM/ComposerSortOrder"][..]),
+        (Field::SortShow, &["WM/ShowNameSortOrder"][..]),
+        (Field::MbAlbumType, &["MusicBrainz Album Type"][..]),
+        (Field::MbAlbumArtistId, &["MusicBrainz Album Artist Id"][..]),
+        (Field::MbAlbumId, &["MusicBrainz Album Id"][..]),
+        (Field::MbAlbumStatus, &["MusicBrainz Album Status"][..]),
+        (Field::MbArtistId, &["MusicBrainz Artist Id"][..]),
+        (Field::MbRecordingId, &["MusicBrainz Track Id"][..]),
+        (Field::MbReleaseGroupId, &["MusicBrainz Release Group Id"][..]),
+        (Field::MbReleaseTrackId, &["MusicBrainz Release Track Id"][..]),
+        (Field::MbWorkId, &["MusicBrainz Work Id"][..]),
+        (Field::RgTrackGain, &["replaygain_track_gain"][..]),
+        (Field::RgTrackPeak, &["replaygain_track_peak"][..]),
+        (Field::RgAlbumGain, &["replaygain_album_gain"][..]),
+        (Field::RgAlbumPeak, &["replaygain_album_peak"][..]),
+    ] {
+        if has(field) {
+            put(names, fields.get(field).to_string());
+        }
+    }
+    if has(Field::MbTrackId) && !has(Field::MbRecordingId) {
+        put(&["MusicBrainz Track Id"], fields.mb_track_id.clone());
+    }
+    if has(Field::Compilation) {
+        let value = match fields.compilation {
+            Some(true) => "1".to_string(),
+            _ => String::new(),
+        };
+        put(&["Compilation", "WM/Compilation"], value);
+    }
+
+    // Keep the original timestamp, as the lofty save path does.
+    let times = std::fs::metadata(path).ok().and_then(|m| {
+        m.accessed()
+            .ok()
+            .and_then(|a| m.modified().ok().map(|mo| (a, mo)))
+    });
+    let result = asf::save(path, &updates).map_err(|e| {
+        format!(
+            "Error while working with music file:\r\n{e}\r\nFile name: {}",
+            path.display()
+        )
+    });
+    if let Some((a, m)) = times {
+        restore_times(path, a, m);
+    }
+    result
+}
+
 pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result<(), String> {
+    if asf::is_asf(path) {
+        return save_asf(path, fields, checked);
+    }
     let mut tagged: TaggedFile = Probe::open(path)
         .map_err(|e| e.to_string())?
         .read()
@@ -1276,6 +1647,9 @@ fn restore_times(_path: &Path, _a: std::time::SystemTime, _m: std::time::SystemT
 
 /// Remove every tag from the file (Remove Tags).
 pub fn remove_tags(path: &Path) -> Result<(), String> {
+    if asf::is_asf(path) {
+        return asf::clear(path).map_err(|e| format!("Error while working with music file:\r\n{e}"));
+    }
     let mut tagged: TaggedFile = Probe::open(path)
         .map_err(|e| e.to_string())?
         .read()
@@ -1305,6 +1679,9 @@ fn mime_of(bytes: &[u8]) -> MimeType {
 
 /// Replace the embedded cover art of a file with the given picture bytes.
 pub fn set_cover(path: &Path, data: Vec<u8>) -> Result<(), String> {
+    if asf::is_asf(path) {
+        return Err("Embedded cover art is not supported for WMA files.".into());
+    }
     let mime = mime_of(&data);
     let mut tagged: TaggedFile = Probe::open(path)
         .map_err(|e| e.to_string())?
@@ -1332,6 +1709,9 @@ pub fn set_cover(path: &Path, data: Vec<u8>) -> Result<(), String> {
 
 /// Remove the embedded cover art from a file.
 pub fn remove_cover(path: &Path) -> Result<(), String> {
+    if asf::is_asf(path) {
+        return Err("Embedded cover art is not supported for WMA files.".into());
+    }
     let mut tagged: TaggedFile = Probe::open(path)
         .map_err(|e| e.to_string())?
         .read()
@@ -1569,5 +1949,49 @@ mod track_save_tests {
         assert_eq!(back.mb_album_release_country, "GB");
         assert_eq!(back.mb_work_id, "work-1");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod asf_tests {
+    use super::*;
+
+    #[test]
+    fn wma_files_are_read_and_tags_round_trip() {
+        let dir = std::env::temp_dir().join(format!("tagrename-wma-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("roundtrip.wma");
+        std::fs::write(&path, crate::asf::fixture()).unwrap();
+
+        let file = read_file(&path).unwrap();
+        assert_eq!(file.tag_kind, "WMA");
+        assert_eq!(file.fields.title, "Original Title");
+        assert_eq!(file.fields.artist, "Original Artist");
+        assert_eq!(file.fields.album, "Test Album");
+        assert_eq!(file.fields.year, "2024");
+        assert_eq!(file.fields.track, "3");
+        assert_eq!(file.fields.track_total, "12");
+        assert_eq!(file.duration_secs, 120.0);
+        assert_eq!(file.bitrate_kbps, 192);
+        assert_eq!(file.sample_rate, 44_100);
+        assert_eq!(file.channels, 2);
+
+        let mut fields = file.fields.clone();
+        fields.title = "Changed Title".into();
+        fields.artist = "Changed Artist".into();
+        fields.album.clear();
+        save_fields(
+            &path,
+            &fields,
+            &[Field::Title, Field::Artist, Field::Album],
+        )
+        .unwrap();
+
+        let back = read_file(&path).unwrap();
+        assert_eq!(back.fields.title, "Changed Title");
+        assert_eq!(back.fields.artist, "Changed Artist");
+        assert_eq!(back.fields.album, "");
+        assert_eq!(back.duration_secs, 120.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

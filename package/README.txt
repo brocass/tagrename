@@ -1,4 +1,4 @@
-Tag:Rename 1.1.8 - modern dark edition (Linux, 64-bit)
+Tag:Rename 1.1.9 - modern dark edition (Linux, 64-bit)
 ======================================================
 
 What is in this folder
@@ -20,6 +20,7 @@ Remove
 Notes
   - No administrator rights are needed; everything goes into ~/.local.
   - The program needs a desktop session (Wayland or X11) to open its window.
+  - WMA / ASF / WMV files now load and save tags like the other supported formats.
   - Use View > Appearance to pick a colour scheme (System, Light or Dark) and a theme. Dark is the starting scheme.
   - Appearance also has Import and Create theme. Custom themes are kept in
     ~/.config/tagrename/themes.json and can be exported/imported as .json files.
@@ -27,5 +28,5 @@ Notes
     picker; a custom theme card's pencil opens it for editing or removal.
   - Right-click a music file (or folder) in your file manager and choose
     Tag:Rename under "Open With" to load that file's whole folder.
-  - On Arch-based systems (such as Omarchy) there is also a package file, tagrename-1.1.8-1-x86_64.pkg.tar.zst,
-    installed with:  sudo pacman -U tagrename-1.1.8-1-x86_64.pkg.tar.zst
+  - On Arch-based systems (such as Omarchy) there is also a package file, tagrename-1.1.9-1-x86_64.pkg.tar.zst,
+    installed with:  sudo pacman -U tagrename-1.1.9-1-x86_64.pkg.tar.zst

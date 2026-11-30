@@ -225,3 +225,17 @@
   music files and folders.
 - Launching the app with a file path loads that file's whole folder and
   checks/scrolls to the file, so the rest of the folder stays visible.
+
+## Round: Windows Media Audio support (2026-11-30)
+
+- WMA, ASF and WMV files now appear in the folder scanner and read their
+  tags through a native ASF header parser (Lofty cannot read ASF).
+- Title, artist, album, year, genre, track/disc numbers and the other Tag
+  Editor fields map from ASF Content Description, Extended Content and
+  Metadata Library attributes.
+- Checked tag fields save back into ASF attributes; a Content Description
+  object is added when a file does not already have one. Remove Tags clears
+  the supported ASF metadata objects.
+- Verified on real WMA Pro and WMA v2 samples that reading, saving and
+  playback metadata stay intact.
+- Version bumped to 1.1.9 for both Linux and Windows packages.

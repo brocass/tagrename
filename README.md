@@ -6,7 +6,7 @@ A fast, modern dark/light tag editor and file renamer for music libraries, built
 
 ## Features
 
-- **Tag editing** for common audio formats, including multi-file editing.
+- **Tag editing** for common audio formats, including WMA/ASF/WMV, with multi-file editing.
 - **File and folder renaming** using masks, with retained mask choices.
 - **MusicBrainz / ReplayGain / Lyrics / Sorting** tabs in the Tag Editor.
 - **Cover art management**: add/replace, save to file, remove embedded art; folder cover art supports copy from file art and detects `folder.*` / `cover.*`.

@@ -7,6 +7,7 @@
 
 use eframe::egui;
 
+mod asf;
 mod data;
 mod mask;
 mod native_picker;
