@@ -783,6 +783,15 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
+/// Same look, greyed out and inert while `enabled` is false.
+pub fn primary_button_enabled(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label).color(c_text_dim()).strong(),
+    )
+    .fill(c_bg())
+    .stroke(Stroke::new(1.0, c_text_dim()));
+    ui.add_enabled(enabled, btn)
+}
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};

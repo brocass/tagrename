@@ -265,3 +265,56 @@
   `WriteOptions::new()` fails on a copy of "02 - Trinity", raised options
   save it successfully.
 - Version bumped to 1.1.10 for both Linux and Windows packages.
+
+## Round: Windows 1.1.10 packages built in the VM (2026-12-04)
+
+- The Windows VM (dockurr/QEMU, share Z:\ = /home/steven/Windows) rebuilt the
+  1.1.10 sources. The source tree at Z:\tagrename-windows-build was rsynced
+  from the repo (Cargo.toml 1.1.10, tag-save fix, installer and PKGBUILD
+  bumped) and Z:\rebuild-all.ps1 was bumped to 1.1.10 names.
+- Building on the Z: share proved unusable for a full dependency build
+  (43 crates in ~100 minutes); the tree is now copied to the VM's local
+  C:\trb10 by Z:\cdrive-build.ps1, built there, and the exe plus the zip and
+  Inno Setup installer are pushed back to Z:. Z:\cdrive-build.ps1 mirrors the
+  source with robocopy /MIR /XD target so the C: dependency cache survives
+  between runs.
+- The guest's UK keyboard layout turns typed \ into #, " into @ and | into ~,
+  so console commands are typed with forward slashes only; Z: was remapped in
+  the elevated console with net use (UNC built from [char]92 because of the
+  layout) before running the scripts.
+- The first C: build finished in 12m 41s of cargo time (the host was heavily
+  swapping, which throttled the VM's vCPUs) and produced
+  Z:\Tag-Rename-1.1.10-windows-x64.zip and Z:\Tag-Rename-1.1.10-setup.exe
+  (Inno Setup "Successful compile").
+- Found while verifying the exe: the title bar version string
+  (ui_layout.rs) and the About dialog (ui_dialogs.rs) were hardcoded ("1.1.9"
+  and a stale "Tag:Rename 1.1.4"). Both now come from
+  env!("CARGO_PKG_VERSION"), and package/README.txt plus
+  package/README-windows.txt were bumped to 1.1.10. Linux tests 51/51, Linux
+  package rebuilt and reinstalled (~/.local/bin/tagrename
+  c9ce6ac81166c96133bc831b9a1e92b9ddf8846d3196ff6b4b1c6c28b4162484), and the
+  Linux dist tarball repackaged with the fixed strings.
+
+## Round: tag writes moved off the UI thread (2026-12-04)
+
+- Reported: applying tags froze the app long enough for the desktop to show
+  "application not responding". Every tag write path (Tag Editor Save / Save
+  and Next / Save and Prev / Remove Tag, the Multi File Tag Editor's Save
+  Tags, Paste Tag, the Remove Tags confirmation) looped over the files on
+  the UI thread, doing the write plus a full re-read per file — seconds per
+  file on a busy disk, all inside the egui frame.
+- All of those paths now queue per-file write jobs (FileWrite::SaveFields /
+  SetCover / RemoveCover / RemoveTags) to a worker thread through
+  App::start_save, mirroring the existing background folder scan. The worker
+  sends SaveEvent::Reloaded per file (the row is only replaced when the row
+  list still holds the same path at that index), plus one Say and one
+  joined Warn at the end. App::poll_saving drains the events every frame at
+  the same call sites as poll_loading.
+- While a save is running the editor's Save / Save and Next / Save and Prev
+  buttons are disabled, the Multi editor's Save Tags button is drawn inert,
+  and start_save ignores a second command with a "Still saving..." toast so
+  two jobs can never race on the same files.
+- Linux: cargo test 51/51, rebuilt and reinstalled to ~/.local/bin/tagrename,
+  dist tarball repackaged. Windows sources synced; the Windows 1.1.10
+  package will be rebuilt once the in-flight VM build finishes (its C: cache
+  makes that an app-crate-only rebuild).

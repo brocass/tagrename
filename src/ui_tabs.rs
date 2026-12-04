@@ -205,7 +205,7 @@ pub fn multi_editor_tab(ui: &mut Ui, app: &mut App) {
     });
     // The buttons, in their own section.
     action_section(ui, "Tag actions:", |ui| {
-        if primary_button(ui, "Save Tags").clicked() {
+        if primary_button_enabled(ui, "Save Tags", app.saving.is_none()).clicked() {
             app.save_multi_tags();
         }
         if ui.button("Remove Tags").clicked() {

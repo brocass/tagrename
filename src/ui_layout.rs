@@ -32,6 +32,7 @@ pub fn update(app: &mut App, root: &mut Ui) {
     // Pick up background folder-scan progress / results (the person's
     // library is thousands of files; the read must not freeze the UI).
     app.poll_loading();
+    app.poll_saving();
 
     window_chrome(root, &ctx);
     menu_bar(app, root, &ctx);
@@ -119,7 +120,7 @@ fn window_chrome(root: &mut Ui, ctx: &Context) {
             ui.painter().text(
                 bar.left_center() + egui::vec2(118.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                "1.1.9",
+                env!("CARGO_PKG_VERSION"),
                 egui::FontId::proportional(12.0),
                 c_text_dim(),
             );
@@ -1760,6 +1761,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
             assert!(guard < 10000, "scan did not settle");

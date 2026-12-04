@@ -8,7 +8,7 @@ use egui::{Layout, RichText, Ui};
 
 use crate::data::{Field, ALL_FIELDS};
 use crate::theme::*;
-use crate::ui::App;
+use crate::ui::{App, FileWrite, SaveJob};
 
 #[derive(Clone, Debug)]
 pub struct EditorResult {
@@ -946,32 +946,33 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
             app.say("This file's tag has no separate ID3v1 part to copy.");
         }
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Save and Next").clicked() {
+            let busy = app.saving.is_some();
+            if ui.add_enabled(!busy, egui::Button::new("Save and Next")).clicked() {
                 save_current(app, ed);
                 move_focus(app, ed, 1);
             }
             if ui.button("Remove Tag").clicked() {
                 if let Some(i) = app.focused {
                     let path = app.files[i].path.clone();
-                    match crate::data::remove_tags(&path) {
-                        Ok(()) => {
-                            if let Some(re) = crate::data::read_file(&path) {
-                                app.files[i] = re;
-                            }
-                            app.say("Tag removed.");
-                        }
-                        Err(e) => app.warn(e),
-                    }
+                    app.start_save(
+                        "Removing the tag...".to_string(),
+                        vec![SaveJob {
+                            index: i,
+                            path: path.clone(),
+                            ops: vec![FileWrite::RemoveTags],
+                        }],
+                        |_done| "Tag removed.".to_string(),
+                    );
                 }
             }
             if ui.button("Cancel").clicked() {
                 *keep = false;
             }
-            if ui.button("Save").clicked() {
+            if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
                 save_current(app, ed);
                 *keep = false;
             }
-            if ui.button("Save and Prev").clicked() {
+            if ui.add_enabled(!busy, egui::Button::new("Save and Prev")).clicked() {
                 save_current(app, ed);
                 move_focus(app, ed, -1);
             }
@@ -1247,6 +1248,7 @@ pub fn apply_result(app: &mut App, result: EditorResult) {
     } else {
         vec![result.index]
     };
+    let mut jobs: Vec<SaveJob> = Vec::new();
     for i in &indices {
         if *i >= app.files.len() {
             continue;
@@ -1263,27 +1265,25 @@ pub fn apply_result(app: &mut App, result: EditorResult) {
         if result.compilation.is_some() {
             checked.push(Field::Compilation);
         }
+        let mut ops: Vec<FileWrite> = Vec::new();
         if !checked.is_empty() {
-            if let Err(e) = crate::data::save_fields(&f.path, &new_fields, &checked) {
-                app.warn(e);
-                continue;
-            }
+            ops.push(FileWrite::SaveFields { fields: new_fields, checked });
         }
         if let Some((_, bytes)) = &result.cover_set {
-            if let Err(e) = crate::data::set_cover(&f.path, bytes.to_vec()) {
-                app.warn(e);
-            }
+            ops.push(FileWrite::SetCover((**bytes).clone()));
         }
         if result.cover_removed {
-            if let Err(e) = crate::data::remove_cover(&f.path) {
-                app.warn(e);
-            }
+            ops.push(FileWrite::RemoveCover);
         }
-        if let Some(reloaded) = crate::data::read_file(&f.path) {
-            app.files[*i] = reloaded;
+        if !ops.is_empty() {
+            jobs.push(SaveJob { index: *i, path: f.path.clone(), ops });
         }
     }
-    app.say("Saved the changed fields.");
+    app.start_save(
+        format!("Saving {} file(s)...", jobs.len()),
+        jobs,
+        |_done| "Saved the changed fields.".to_string(),
+    );
 }
 
 /// Used by the file picker to hand a chosen picture to the editor.

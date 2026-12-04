@@ -1716,7 +1716,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Tag:Rename 1.1.4").strong().size(22.0));
+                    ui.label(RichText::new(concat!("Tag:Rename ", env!("CARGO_PKG_VERSION"))).strong().size(22.0));
                     ui.label(
                         RichText::new("Music tag editor — modern dark edition").color(c_text_dim()),
                     );
@@ -1754,26 +1754,19 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Yes").clicked() {
-                        let mut done = 0;
-                        let mut errors = Vec::new();
-                        for i in &indices {
-                            let f = &app.files[*i];
-                            match crate::data::remove_tags(&f.path) {
-                                Ok(()) => {
-                                    if let Some(re) = crate::data::read_file(&f.path) {
-                                        app.files[*i] = re;
-                                    }
-                                    done += 1;
-                                }
-                                Err(e) => errors.push(e),
-                            }
-                        }
-                        if done > 0 {
-                            app.say(format!("Tags removed from {done} file(s)."));
-                        }
-                        if !errors.is_empty() {
-                            app.warn(errors.join("\n"));
-                        }
+                        let jobs: Vec<crate::ui::SaveJob> = indices
+                            .iter()
+                            .map(|&i| crate::ui::SaveJob {
+                                index: i,
+                                path: app.files[i].path.clone(),
+                                ops: vec![crate::ui::FileWrite::RemoveTags],
+                            })
+                            .collect();
+                        app.start_save(
+                            format!("Removing tags from {} file(s)...", jobs.len()),
+                            jobs,
+                            |done| format!("Tags removed from {done} file(s)."),
+                        );
                         app.dlg.confirm_remove = None;
                     }
                     if ui.button("No").clicked() {

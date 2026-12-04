@@ -316,7 +316,7 @@ pub enum LoadEvent {
     Done(Vec<MusicFile>),
 }
 
-/// A folder scan running in the background (the person's library holds
+/// A background folder scan running in the background (the person's library holds
 /// ~20,000 files in ~1,000 artist folders — reading it on the UI thread
 /// would look like a freeze).
 pub struct Loading {
@@ -324,6 +324,44 @@ pub struct Loading {
     pub sub: bool,
     pub seen: usize,
     rx: std::sync::mpsc::Receiver<LoadEvent>,
+}
+
+/// One write operation for a single file, performed in order on the
+/// worker thread (the order mirrors the old synchronous code paths).
+pub enum FileWrite {
+    /// Write the ticked tag fields.
+    SaveFields { fields: TagFields, checked: Vec<Field> },
+    /// Replace the embedded cover art.
+    SetCover(Vec<u8>),
+    /// Remove the embedded cover art.
+    RemoveCover,
+    /// Remove every tag from the file.
+    RemoveTags,
+}
+
+/// A job: the writes for one file row. The row keeps its index and the
+/// path it had when the job was queued, so a reload while the writes are
+/// still running cannot paste a result into the wrong row.
+pub struct SaveJob {
+    pub index: usize,
+    pub path: PathBuf,
+    pub ops: Vec<FileWrite>,
+}
+
+pub enum SaveEvent {
+    /// The file's writes finished; the re-read result replaces the row.
+    Reloaded { index: usize, path: PathBuf, file: MusicFile },
+    Say(String),
+    Warn(String),
+}
+
+/// Tag writes running in the background. Writing tags (and re-reading the
+/// file afterwards) does several full-file passes per track; on a busy or
+/// slow disk that is seconds per file, which freezes the UI when done on
+/// the UI thread — the compositor then flags the window as not responding.
+pub struct Saving {
+    pub label: String,
+    rx: std::sync::mpsc::Receiver<SaveEvent>,
 }
 
 /// The rows Open shows for one folder. `include_subfolders` is the Search
@@ -498,6 +536,9 @@ pub struct App {
     /// The folder scan running in the background, if any.
     pub loading: Option<Loading>,
 
+    /// Tag writes running in the background, if any.
+    pub saving: Option<Saving>,
+
     // Texture cache for cover art
     pub textures: HashMap<String, egui::TextureHandle>,
 
@@ -650,6 +691,7 @@ impl App {
             update_id3v1_if_exists: true,
             dlg,
             loading: None,
+            saving: None,
             textures: HashMap::new(),
             shot: None,
         }
@@ -1042,6 +1084,92 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     // The scan was replaced or cancelled; nothing to apply.
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Queue tag writes for the given rows on a worker thread. `done`
+    /// builds the status message from the number of files whose writes
+    /// succeeded; errors are collected and shown as one warning.
+    ///
+    /// While a save is running further save commands are ignored (the
+    /// writes of a second job would race the first on the same files).
+    pub fn start_save(
+        &mut self,
+        label: impl Into<String>,
+        jobs: Vec<SaveJob>,
+        done: impl Fn(usize) -> String + Send + 'static,
+    ) {
+        if self.saving.is_some() {
+            self.say("Still saving the previous changes...");
+            return;
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut saved = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for job in jobs {
+                let mut ok = true;
+                for op in &job.ops {
+                    let result = match op {
+                        FileWrite::SaveFields { fields, checked } => {
+                            data::save_fields(&job.path, fields, checked)
+                        }
+                        FileWrite::SetCover(bytes) => data::set_cover(&job.path, bytes.clone()),
+                        FileWrite::RemoveCover => data::remove_cover(&job.path),
+                        FileWrite::RemoveTags => data::remove_tags(&job.path),
+                    };
+                    if let Err(e) = result {
+                        errors.push(e);
+                        ok = false;
+                    }
+                }
+                if ok {
+                    saved += 1;
+                }
+                if let Some(file) = data::read_file(&job.path) {
+                    let _ = tx.send(SaveEvent::Reloaded {
+                        index: job.index,
+                        path: job.path.clone(),
+                        file,
+                    });
+                }
+            }
+            if saved > 0 {
+                let _ = tx.send(SaveEvent::Say(done(saved)));
+            }
+            if !errors.is_empty() {
+                let _ = tx.send(SaveEvent::Warn(errors.join("\n")));
+            }
+        });
+        self.saving = Some(Saving { label: label.into(), rx });
+    }
+
+    /// Apply finished background tag writes (called every frame).
+    pub fn poll_saving(&mut self) {
+        let Some(mut saving) = self.saving.take() else { return };
+        loop {
+            match saving.rx.try_recv() {
+                Ok(SaveEvent::Reloaded { index, path, file }) => {
+                    // The row list may have been reloaded while the writes
+                    // ran; only replace the row the job was queued for.
+                    if index < self.files.len() && self.files[index].path == path {
+                        self.files[index] = file;
+                    }
+                }
+                Ok(SaveEvent::Say(msg)) => self.say(msg),
+                Ok(SaveEvent::Warn(msg)) => self.warn(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.saving = Some(saving);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker finished; nothing left to apply.
                     return;
                 }
             }
@@ -1455,26 +1583,22 @@ impl App {
                 values.set(*f, &v);
             }
         }
-        let mut errors = Vec::new();
-        let mut done = 0;
-        for i in &indices {
-            let f = &self.files[*i];
-            match data::save_fields(&f.path, &values, &fields_to_write) {
-                Ok(()) => {
-                    if let Some(reloaded) = data::read_file(&f.path) {
-                        self.files[*i] = reloaded;
-                    }
-                    done += 1;
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        if done > 0 {
-            self.say(format!("Saved tags to {done} file(s)."));
-        }
-        if !errors.is_empty() {
-            self.warn(errors.join("\n"));
-        }
+        let jobs: Vec<SaveJob> = indices
+            .iter()
+            .map(|&i| SaveJob {
+                index: i,
+                path: self.files[i].path.clone(),
+                ops: vec![FileWrite::SaveFields {
+                    fields: values.clone(),
+                    checked: fields_to_write.clone(),
+                }],
+            })
+            .collect();
+        self.start_save(
+            format!("Saving tags to {} file(s)...", jobs.len()),
+            jobs,
+            |done| format!("Saved tags to {done} file(s)."),
+        );
     }
 
     /// Remove Tags from every checked file.
@@ -1501,27 +1625,22 @@ impl App {
             self.warn("Nothing to paste!");
             return;
         };
-        let mut done = 0;
-        let mut errors = Vec::new();
-        for i in indices {
-            let f = &self.files[*i];
-            let fields: Vec<Field> = ALL_FIELDS.to_vec();
-            match data::save_fields(&f.path, &tag, &fields) {
-                Ok(()) => {
-                    if let Some(reloaded) = data::read_file(&f.path) {
-                        self.files[*i] = reloaded;
-                    }
-                    done += 1;
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        if done > 0 {
-            self.say(format!("Paste Tag to {done} File(s) done."));
-        }
-        if !errors.is_empty() {
-            self.warn(errors.join("\n"));
-        }
+        let jobs: Vec<SaveJob> = indices
+            .iter()
+            .map(|&i| SaveJob {
+                index: i,
+                path: self.files[i].path.clone(),
+                ops: vec![FileWrite::SaveFields {
+                    fields: tag.clone(),
+                    checked: ALL_FIELDS.to_vec(),
+                }],
+            })
+            .collect();
+        self.start_save(
+            format!("Pasting tag into {} file(s)...", jobs.len()),
+            jobs,
+            |done| format!("Paste Tag to {done} File(s) done."),
+        );
     }
 
     /// Copy from Focused File into the multi-file editor.
@@ -2516,6 +2635,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
             assert!(guard < 10000, "scan did not settle");
@@ -2671,6 +2791,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(5));
             guard += 1;
             assert!(guard < 4000, "scan did not settle");
