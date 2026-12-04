@@ -1144,6 +1144,23 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
 /// an ID3v2 tag. This writes the TRCK frame as text so the zero is kept.
 /// ID3v2 keeps the total in the same frame ("03/12"), so the caller passes
 /// the complete text, including "/total" when one is set.
+
+/// Write options used for every save.
+///
+/// Some MP3s carry more than 1 KiB of zero padding between their ID3v2 tag
+/// and the first audio frame (Picard-written Chigliak tracks have ~1.2 KiB).
+/// lofty re-detects the file format from the content on every save and only
+/// searches the default `max_junk_bytes` (1024) bytes for the first frame
+/// sync, so the save fails with "no format could be determined from the
+/// provided file". Reading still works because the format is taken from the
+/// ".mp3" extension. Raising the limit makes those files writable.
+const SAVE_MAX_JUNK_BYTES: usize = 8 * 1024;
+
+fn write_options() -> WriteOptions {
+    WriteOptions::new()
+        .parse_options(ParseOptions::new().max_junk_bytes(SAVE_MAX_JUNK_BYTES))
+}
+
 fn write_id3v2_track_text(path: &Path, track: &str) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut mpeg = MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|e| e.to_string())?;
@@ -1154,7 +1171,7 @@ fn write_id3v2_track_text(path: &Path, track: &str) -> Result<(), String> {
     let id = FrameId::Valid(Cow::Borrowed("TRCK"));
     let _: Vec<_> = id3.remove(&id).collect();
     id3.insert(Frame::Text(TextInformationFrame::new(id, TextEncoding::UTF8, track.to_string())));
-    mpeg.save_to_path(path, WriteOptions::new()).map_err(|e| e.to_string())
+    mpeg.save_to_path(path, write_options()).map_err(|e| e.to_string())
 }
 
 /// MusicBrainz values lofty has no key for; MP3 files keep them as ID3v2
@@ -1182,7 +1199,7 @@ fn write_id3v2_user_text(path: &Path, items: &[(&str, &String, bool)]) -> Result
             id3.insert_user_text(desc.to_string(), value.to_string());
         }
     }
-    mpeg.save_to_path(path, WriteOptions::new()).map_err(|e| e.to_string())
+    mpeg.save_to_path(path, write_options()).map_err(|e| e.to_string())
 }
 
 /// Write checked fields into an ASF/WMA file. ASF uses UTF-16 name/value
@@ -1577,7 +1594,7 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
             .and_then(|a| m.modified().ok().map(|mo| (a, mo)))
     });
     let res = tagged
-        .save_to_path(path, WriteOptions::new())
+        .save_to_path(path, write_options())
         .map_err(|e| {
             format!(
                 "Error while working with music file:\r\n{e}\r\nFile name: {}",
@@ -1656,7 +1673,7 @@ pub fn remove_tags(path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     tagged.clear();
     tagged
-        .save_to_path(path, WriteOptions::new())
+        .save_to_path(path, write_options())
         .map_err(|e| format!("Error while working with music file:\r\n{e}"))
 }
 
@@ -1703,7 +1720,7 @@ pub fn set_cover(path: &Path, data: Vec<u8>) -> Result<(), String> {
         .build();
     tag.push_picture(pic);
     tagged
-        .save_to_path(path, WriteOptions::new())
+        .save_to_path(path, write_options())
         .map_err(|e| e.to_string())
 }
 
@@ -1720,7 +1737,7 @@ pub fn remove_cover(path: &Path) -> Result<(), String> {
         clear_pictures(tag);
     }
     tagged
-        .save_to_path(path, WriteOptions::new())
+        .save_to_path(path, write_options())
         .map_err(|e| e.to_string())
 }
 
@@ -1834,6 +1851,41 @@ mod track_save_tests {
         fields.track = "03".into();
         save_fields(&path, &fields, &[Field::Track]).unwrap();
         assert_eq!(read_file(&path).unwrap().fields.track, "03");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saves_mp3_with_over_1kib_of_padding_after_the_id3_tag() {
+        // Files written by MusicBrainz Picard can carry ~1.2 KiB of zero
+        // padding between the ID3v2 tag and the first audio frame. lofty's
+        // save-time format check only skips its default 1024 junk bytes, so
+        // every save on such files failed with "no format could be
+        // determined from the provided file". The save must raise that
+        // limit (see `write_options`) instead.
+        let path = std::env::temp_dir().join("tagrename-junk-after-tag-save-test.mp3");
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut frame = b"TRCK".to_vec();
+        frame.extend_from_slice(&[0, 0, 0, 2, 0, 0, 3, b'1']);
+        // The padding is folded into the header's syncsafe tag size.
+        let size = frame.len() as u32 + 1211;
+        for (index, shift) in [(6, 21), (7, 14), (8, 7), (9, 0)] {
+            bytes[index] = ((size >> shift) & 0x7F) as u8;
+        }
+        bytes.extend_from_slice(&frame);
+        bytes.extend_from_slice(&[0u8; 1211]);
+        for _ in 0..400 {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend_from_slice(&[0u8; 413]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let fields = read_file(&path).unwrap().fields;
+        assert_eq!(fields.track, "1");
+        let mut fields = fields;
+        fields.title = "Test Title".into();
+        save_fields(&path, &fields, &[Field::Track, Field::Title]).unwrap();
+        assert_eq!(read_file(&path).unwrap().fields.title, "Test Title");
+        assert_eq!(read_file(&path).unwrap().fields.track, "1");
         let _ = std::fs::remove_file(&path);
     }
 

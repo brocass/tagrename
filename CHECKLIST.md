@@ -239,3 +239,29 @@
 - Verified on real WMA Pro and WMA v2 samples that reading, saving and
   playback metadata stay intact.
 - Version bumped to 1.1.9 for both Linux and Windows packages.
+
+## Round: fix saves failing on MP3s with >1 KiB of padding after the tag (2026-12-04)
+
+- Reported: Tag:Rename could not write tags to the MP3s in
+  `/mnt/pool/Music/Music/Adam Johnson/Chigliak` ("Error while working with
+  music file"), while MusicBrainz Picard writes them fine.
+- Root cause: those files (written by Picard) carry ~1.2 KiB of zero
+  padding between the ID3v2 tag and the first MPEG audio frame. On every
+  save lofty re-detects the file format from the file content and only
+  searches the default `max_junk_bytes` (1024) bytes for the first frame
+  sync, so the save failed with "no format could be determined from the
+  provided file". Reading kept working because the file type is taken from
+  the ".mp3" extension, so the tracks loaded fine and only saving broke.
+- Fix: every save path (`save_fields`, `write_id3v2_track_text`,
+  `write_id3v2_user_text`, `remove_tags`, cover replace/remove) now uses a
+  shared `write_options()` that raises `max_junk_bytes` to 8 KiB
+  (`WriteOptions::new().parse_options(ParseOptions::new().max_junk_bytes(..))`),
+  which propagates into lofty's save-time format check. The audio and the
+  padding bytes themselves are untouched.
+- Regression test `saves_mp3_with_over_1kib_of_padding_after_the_id3_tag`
+  builds a Picard-shaped file (tag + 1211 zero bytes + frames) and asserts
+  a save round-trips. All 51 tests pass.
+- Reproduced with a standalone lofty 0.25 harness first: default
+  `WriteOptions::new()` fails on a copy of "02 - Trinity", raised options
+  save it successfully.
+- Version bumped to 1.1.10 for both Linux and Windows packages.
