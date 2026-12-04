@@ -1759,6 +1759,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                             .map(|&i| crate::ui::SaveJob {
                                 index: i,
                                 path: app.files[i].path.clone(),
+                                keep_cover: app.files[i].cover.is_some(),
                                 ops: vec![crate::ui::FileWrite::RemoveTags],
                             })
                             .collect();

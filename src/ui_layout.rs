@@ -701,8 +701,13 @@ fn status_bar(app: &mut App, root: &mut Ui) {
                 ui.set_max_height(26.0);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(loading) = &app.loading {
+                        let count = if loading.total > 0 {
+                            format!("{} / {} files", loading.seen, loading.total)
+                        } else {
+                            format!("{} files", loading.seen)
+                        };
                         ui.label(
-                            RichText::new(format!("Reading: {} files", loading.seen))
+                            RichText::new(format!("Reading: {count}"))
                                 .color(c_accent())
                                 .size(13.5),
                         );
@@ -1795,6 +1800,35 @@ mod tests {
         assert!(app.checked.iter().all(|c| *c), "Ctrl+A selects folder and file");
         app.toggle_row_expand(0);
         assert_eq!(app.files.len(), 1, "collapsing hides the children again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flat_scan_lists_every_file_below_a_tree() {
+        use crate::ui::App;
+        let root = std::env::temp_dir().join("tagrename_flat_scan_test");
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, names) in [
+            ("Artist One", vec!["01 - One.wav", "02 - Two.wav"]),
+            ("Artist One/Remixes", vec!["03 - Three.wav"]),
+            ("Artist Two", vec!["04 - Four.wav"]),
+        ] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in names {
+                tiny_wav(&dir.join(name));
+            }
+        }
+        // Not music: must not appear in the flat list.
+        std::fs::write(root.join("Artist Two/notes.txt"), b"skip me").unwrap();
+
+        let mut app = App::new();
+        app.search_subfolders = true;
+        app.flat_file_search = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        assert_eq!(app.files.len(), 4, "flat scan collects every audio file below the root");
+        assert!(app.files.iter().all(|f| !f.is_dir), "no folder rows in a flat scan");
         let _ = std::fs::remove_dir_all(&root);
     }
 

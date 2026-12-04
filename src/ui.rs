@@ -312,7 +312,8 @@ pub const MIN_COL_W: f32 = 30.0;
 
 /// Events from a background folder scan.
 pub enum LoadEvent {
-    Progress(usize),
+    /// Files read so far, and the total that was found (0 until known).
+    Progress { done: usize, total: usize },
     Done(Vec<MusicFile>),
 }
 
@@ -323,6 +324,7 @@ pub struct Loading {
     pub folder: PathBuf,
     pub sub: bool,
     pub seen: usize,
+    pub total: usize,
     rx: std::sync::mpsc::Receiver<LoadEvent>,
 }
 
@@ -341,10 +343,13 @@ pub enum FileWrite {
 
 /// A job: the writes for one file row. The row keeps its index and the
 /// path it had when the job was queued, so a reload while the writes are
-/// still running cannot paste a result into the wrong row.
+/// still running cannot paste a result into the wrong row. `keep_cover`
+/// mirrors whether the row held its cover bytes in memory (bulk scans do
+/// not; see `read_file_opts`).
 pub struct SaveJob {
     pub index: usize,
     pub path: PathBuf,
+    pub keep_cover: bool,
     pub ops: Vec<FileWrite>,
 }
 
@@ -368,8 +373,67 @@ pub struct Saving {
 /// Subfolders tick box: when it is off, only music files sitting directly in
 /// this folder are listed — a parent/artist folder with no direct songs
 /// therefore produces an empty list instead of a row per album.
-fn scan_folder_rows(path: &Path, include_subfolders: bool) -> Vec<MusicFile> {
-    let mut rows: Vec<MusicFile> = Vec::new();
+/// How many files one scan worker reads between progress updates.
+const SCAN_PROGRESS_EVERY: usize = 25;
+
+/// Read the audio files with a small pool of workers, keeping the walk
+/// order, and report progress through `tx`. Reading a tag does several
+/// passes per file; one thread over a FUSE pool mount is so slow that a
+/// large flat scan looks frozen — parallel workers plus progress keep it
+/// moving visibly.
+fn read_rows_parallel(
+    mut slots: Vec<Option<MusicFile>>,
+    paths: Vec<(usize, PathBuf)>,
+    total: usize,
+    tx: &std::sync::mpsc::Sender<LoadEvent>,
+) -> Vec<Option<MusicFile>> {
+    let mut slots = slots;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if paths.is_empty() {
+        return slots;
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chunk = paths.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (t, slice) in paths.chunks(chunk).enumerate() {
+            let done = done.clone();
+            let tx = tx.clone();
+            handles.push((t, s.spawn(move || {
+                let mut rows: Vec<Option<MusicFile>> = Vec::with_capacity(slice.len());
+                for (i, path) in slice {
+                    rows.push(data::read_file_opts(path, false));
+                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % SCAN_PROGRESS_EVERY == 0 || n == total {
+                        let _ = tx.send(LoadEvent::Progress { done: n, total });
+                    }
+                }
+                rows
+            })));
+        }
+        for (t, handle) in handles {
+            let rows = handle.join().unwrap_or_default();
+            for (k, row) in rows.into_iter().enumerate() {
+                let slot = t * chunk + k;
+                if slot < slots.len() {
+                    slots[slot] = row;
+                }
+            }
+        }
+    });
+    slots
+}
+
+fn scan_folder_rows(
+    path: &Path,
+    include_subfolders: bool,
+    tx: &std::sync::mpsc::Sender<LoadEvent>,
+) -> Vec<MusicFile> {
+    let mut slots: Vec<Option<MusicFile>> = Vec::new();
+    let mut file_jobs: Vec<(usize, PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(path) {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
@@ -379,33 +443,51 @@ fn scan_folder_rows(path: &Path, include_subfolders: bool) -> Vec<MusicFile> {
             if n.starts_with('.') { continue; }
             if p.is_dir() {
                 if include_subfolders {
-                    if let Some(m) = data::read_folder_row(&p) { rows.push(m); }
+                    if let Some(m) = data::read_folder_row(&p) { slots.push(Some(m)); }
+                } else {
+                    slots.push(None);
                 }
             } else if data::is_audio_file(&p) {
-                if let Some(m) = data::read_file(&p) { rows.push(m); }
+                file_jobs.push((slots.len(), p));
+                slots.push(None);
             }
         }
     }
-    rows
+    let total = file_jobs.len();
+    let rows = read_rows_parallel(slots, file_jobs, total, tx);
+    rows.into_iter().flatten().collect()
 }
 
 /// Flat File Search: every music file below `path`, in one list, with no
 /// folder rows. This is the original's "Flat File List" view, restored
 /// under the name the person asked for.
-fn scan_flat_rows(path: &Path) -> Vec<MusicFile> {
-    walkdir::WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && data::is_audio_file(e.path()))
-        .filter(|e| {
-            e.path()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| !n.starts_with('.'))
-                .unwrap_or(false)
-        })
-        .filter_map(|e| data::read_file(e.path()))
-        .collect()
+fn scan_flat_rows(
+    path: &Path,
+    tx: &std::sync::mpsc::Sender<LoadEvent>,
+) -> Vec<MusicFile> {
+    // First a plain metadata walk (fast, no tag reads), then the tag
+    // reads in parallel, keeping the walk order.
+    let mut slots: Vec<Option<MusicFile>> = Vec::new();
+    let mut file_jobs: Vec<(usize, PathBuf)> = Vec::new();
+    for e in walkdir::WalkDir::new(path).into_iter().flatten() {
+        if !(e.file_type().is_file() && data::is_audio_file(e.path())) {
+            continue;
+        }
+        let name_ok = e
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| !n.starts_with('.'))
+            .unwrap_or(false);
+        if !name_ok {
+            continue;
+        }
+        file_jobs.push((slots.len(), e.path().to_path_buf()));
+        slots.push(None);
+    }
+    let total = file_jobs.len();
+    let rows = read_rows_parallel(slots, file_jobs, total, tx);
+    rows.into_iter().flatten().collect()
 }
 
 /// One level of rows below a folder, in display order: folder rows plus
@@ -1048,9 +1130,9 @@ impl App {
         let scan_path = path.to_path_buf();
         std::thread::spawn(move || {
             let rows = if include_subfolders && flat {
-                scan_flat_rows(&scan_path)
+                scan_flat_rows(&scan_path, &tx)
             } else {
-                scan_folder_rows(&scan_path, include_subfolders)
+                scan_folder_rows(&scan_path, include_subfolders, &tx)
             };
             let _ = tx.send(LoadEvent::Done(rows));
         });
@@ -1064,7 +1146,7 @@ impl App {
         self.address = path.display().to_string();
         self.undo_stack.clear();
         self.expanded_rows.clear();
-        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, rx });
+        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, total: 0, rx });
         self.say(format!("Reading {}...", path.display()));
     }
 
@@ -1073,7 +1155,10 @@ impl App {
         let Some(mut loading) = self.loading.take() else { return };
         loop {
             match loading.rx.try_recv() {
-                Ok(LoadEvent::Progress(n)) => loading.seen = n,
+                Ok(LoadEvent::Progress { done, total }) => {
+                    loading.seen = done;
+                    loading.total = total;
+                }
                 Ok(LoadEvent::Done(files)) => {
                     self.finish_load(loading.folder.clone(), loading.sub, files);
                     return;
@@ -1132,7 +1217,7 @@ impl App {
                 if ok {
                     saved += 1;
                 }
-                if let Some(file) = data::read_file(&job.path) {
+                if let Some(file) = data::read_file_opts(&job.path, job.keep_cover) {
                     let _ = tx.send(SaveEvent::Reloaded {
                         index: job.index,
                         path: job.path.clone(),
@@ -1388,6 +1473,19 @@ impl App {
         format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     }
 
+    /// Load a row's embedded cover if it is not held in memory (bulk
+    /// scans leave the bytes out; `has_cover` says whether to expect one).
+    /// Returns the cover after the call.
+    pub fn ensure_cover(&mut self, i: usize) {
+        if i < self.files.len()
+            && self.files[i].cover.is_none()
+            && self.files[i].has_cover
+            && !self.files[i].is_dir
+        {
+            self.files[i].cover = data::read_cover(&self.files[i].path);
+        }
+    }
+
     pub fn cover_texture(&mut self, ctx: &Context, key: &str, bytes: &[u8]) -> Option<&egui::TextureHandle> {
         if !self.textures.contains_key(key) {
             if let Ok(img) = image::load_from_memory(bytes) {
@@ -1588,6 +1686,7 @@ impl App {
             .map(|&i| SaveJob {
                 index: i,
                 path: self.files[i].path.clone(),
+                keep_cover: self.files[i].cover.is_some(),
                 ops: vec![FileWrite::SaveFields {
                     fields: values.clone(),
                     checked: fields_to_write.clone(),
@@ -1630,6 +1729,7 @@ impl App {
             .map(|&i| SaveJob {
                 index: i,
                 path: self.files[i].path.clone(),
+                keep_cover: self.files[i].cover.is_some(),
                 ops: vec![FileWrite::SaveFields {
                     fields: tag.clone(),
                     checked: ALL_FIELDS.to_vec(),

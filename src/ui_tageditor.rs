@@ -88,6 +88,9 @@ impl TagEditor {
             .focused
             .map(|i| app.files[i].fields.clone())
             .unwrap_or_default();
+        if let Some(i) = app.focused {
+            app.ensure_cover(i);
+        }
         let cover_original = app.focused.and_then(|i| app.files[i].cover.clone());
         TagEditor {
             multi,
@@ -959,6 +962,7 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                         vec![SaveJob {
                             index: i,
                             path: path.clone(),
+                            keep_cover: app.files[i].cover.is_some(),
                             ops: vec![FileWrite::RemoveTags],
                         }],
                         |_done| "Tag removed.".to_string(),
@@ -1233,6 +1237,7 @@ fn move_focus(app: &mut App, ed: &mut TagEditor, step: i32) {
     let next = (pos as i32 + step).rem_euclid(rows.len() as i32) as usize;
     let new_focus = rows[next];
     app.focused = Some(new_focus);
+    app.ensure_cover(new_focus);
     ed.indices = vec![new_focus];
     ed.multi = false;
     ed.values = app.files[new_focus].fields.clone();
@@ -1276,7 +1281,12 @@ pub fn apply_result(app: &mut App, result: EditorResult) {
             ops.push(FileWrite::RemoveCover);
         }
         if !ops.is_empty() {
-            jobs.push(SaveJob { index: *i, path: f.path.clone(), ops });
+            jobs.push(SaveJob {
+                index: *i,
+                path: f.path.clone(),
+                keep_cover: f.cover.is_some(),
+                ops,
+            });
         }
     }
     app.start_save(

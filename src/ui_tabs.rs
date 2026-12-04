@@ -354,6 +354,11 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
                             None => (String::new(), None, String::new()),
                         }
                     } else {
+                        // Covers are not held in memory for bulk scans;
+                        // load the focused file's art on first show.
+                        if let Some(i) = app.focused {
+                            app.ensure_cover(i);
+                        }
                         match app.focused.and_then(|i| app.files[i].cover.clone()) {
                             Some((mime, b)) => {
                                 let key = format!("file_cover:{:p}", std::sync::Arc::as_ptr(&b));
@@ -424,6 +429,7 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
                                 .clicked()
                             {
                                 if let Some(i) = app.focused {
+                                    app.ensure_cover(i);
                                     if let Some((mime, bytes)) = app.files.get(i).and_then(|f| f.cover.clone()) {
                                         if let Some(folder) = folder_cover_dir(app) {
                                             let ext = if mime.eq_ignore_ascii_case("PNG")
@@ -510,6 +516,7 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
                                 match data_remove_cover(&path) {
                                     Ok(()) => {
                                         app.files[i].cover = None;
+                                        app.files[i].has_cover = false;
                                         app.say("Removed cover art from the tag.");
                                     }
                                     Err(e) => app.warn(e),

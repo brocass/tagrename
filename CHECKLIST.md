@@ -328,3 +328,38 @@
   copied into the repo dist folder. The packaged exe was verified to contain
   "Tag:Rename 1.1.10" and the new background-save strings
   ("Still saving the previous changes...").
+
+## Round: flat scan of a large library (2026-12-04)
+
+- Reported: opening /mnt/pool/Music/Music (mergerfs FUSE pool, 37,058 audio
+  files) with Search Subfolders and Flat File Search loaded nothing, or
+  seemed frozen. Three compounding causes:
+  1. The scan was single-threaded and did 3-4 file passes per MP3 (lofty
+     probe, separate ID3v2 re-reads for the raw track number and the year,
+     plus a further lofty MpegFile pass for the MusicBrainz TXXX frames).
+     At ~50-100 ms/file that is 40-70 minutes for the library.
+  2. Nothing ever sent LoadEvent::Progress, so the "Reading: N files"
+     indicator stayed at 0 the whole time.
+  3. Every scanned row kept its embedded cover art bytes in memory —
+     37,000 covers of 100-500 KB each is gigabytes of RAM on a host that
+     was already swapping.
+- Fixes:
+  - data.rs: the three ID3v2 re-reads are now one pass
+    (id3v2_read_extras collects the raw TRCK text, the TDRC/TYER year and
+    the TXXX description/value pairs, with UTF-8/UTF-16/UTF-16BE handling
+    verified by new tests). read_file_opts(path, keep_cover) lets a scan
+    leave cover bytes out of memory; read_cover loads one on demand.
+  - ui.rs: the scans first walk the tree collecting paths (0.6 s for the
+    pool), then read tags with a small worker pool (up to 8, walk order
+    kept) sending Progress { done, total } every 25 files. The status bar
+    shows "Reading: done / total files".
+  - Covers are loaded lazily: the cover panel, the tag editor open/Next/Prev
+    and the Copy from File Art button call App::ensure_cover for the focused
+    row; background save jobs remember whether their row held cover bytes
+    (SaveJob.keep_cover) so a large multi-save cannot balloon memory again.
+- Verified: 54 tests pass (new: flat scan of a multi-level tree, TXXX
+  encodings, MusicBrainz field mapping). Headless screenshot runs against
+  the real pool: the Chigliak folder loads all 6 files with the correct
+  year/track/catalog/ISRC and the 600x600 JPEG cover through the new lazy
+  path. Linux binary rebuilt, reinstalled and the dist tarball repackaged;
+  Windows sources synced for the final 1.1.10 build.

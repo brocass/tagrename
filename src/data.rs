@@ -533,6 +533,11 @@ pub struct MusicFile {
     /// True when the bitrate is variable: the original prefixes %0 with
     /// "VBR" for such files (flag at item+0x34, sub_ca0821).
     pub is_vbr: bool,
+    /// True when the file has an embedded cover, even when `cover` is
+    /// None. Bulk scans leave the bytes out (thousands of files would
+    /// otherwise pin hundreds of megabytes of art in memory) and the
+    /// cover is loaded on demand with `read_cover`.
+    pub has_cover: bool,
     /// First embedded cover: (short format name, bytes).
     pub cover: Option<(String, std::sync::Arc<Vec<u8>>)>,
 }
@@ -655,6 +660,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
         name,
         is_dir: true,
         tag_kind: if kinds.is_empty() { "Folder".into() } else { join_limited(&kinds) },
+        has_cover: false,
         fields,
         duration_secs: duration,
         bitrate_kbps: if count == 0 { 0 } else { (bitrate_sum / count as u64) as u32 },
@@ -701,10 +707,20 @@ fn trim_year(raw: &str) -> String {
     }
 }
 
+/// The ID3v2 bits the app needs that lofty's generic tag does not carry:
+/// the raw TRCK text (leading zero kept), the TDRC/TYER year, and the user
+/// text frames (TXXX descriptions, Picard's MusicBrainz names). One pass
+/// over the tag replaces three file re-reads per track.
+struct Id3v2Extras {
+    track: Option<String>,
+    year: Option<String>,
+    user_text: Vec<(String, String)>,
+}
+
 /// Read one text frame straight from an MP3's ID3v2 tag. lofty drops some
 /// frames that are legal in the wild (for example a v2.4 TDRC timestamp in
 /// a v2.3 tag), so the fields that matter to the original are read here.
-fn id3v2_text_frame(path: &Path, want: &[u8; 4]) -> Option<String> {
+fn id3v2_read_extras(path: &Path) -> Option<Id3v2Extras> {
     use std::io::{Read, Seek, SeekFrom};
 
     fn syncsafe(b: &[u8]) -> u64 {
@@ -730,50 +746,112 @@ fn id3v2_text_frame(path: &Path, want: &[u8; 4]) -> Option<String> {
         pos += ext;
         file.seek(SeekFrom::Start(pos)).ok()?;
     }
+
+    let mut track = None;
+    let mut year = None;
+    let mut user_text: Vec<(String, String)> = Vec::new();
     while pos + 10 <= tag_end {
         let mut fh = [0u8; 10];
         if file.read_exact(&mut fh).is_err() || fh[0] == 0 {
             break;
         }
         let size = if version == 4 { syncsafe(&fh[4..8]) } else { plain(&fh[4..8]) };
+        let mut body = vec![0u8; size.min(4096) as usize];
+        let read_ok = size > 0 && file.read_exact(&mut body).is_ok();
         pos += 10 + size;
-        if &fh[0..4] == want {
-            if size == 0 || size > 1024 {
-                return None;
+        if read_ok {
+            match &fh[0..4] {
+                b"TRCK" if track.is_none() => track = id3v2_text(&body),
+                b"TDRC" | b"TYER" if year.is_none() => year = id3v2_text(&body),
+                b"TXXX" => {
+                    if let Some((desc, value)) = id3v2_user_text(&body) {
+                        user_text.push((desc, value));
+                    }
+                }
+                _ => {}
             }
-            let mut body = vec![0u8; size as usize];
-            file.read_exact(&mut body).ok()?;
-            return id3v2_text(&body);
         }
         file.seek(SeekFrom::Start(pos)).ok()?;
     }
-    None
+    Some(Id3v2Extras { track, year, user_text })
 }
 
-/// The track number as the MP3's ID3v2 TRCK frame holds it, leading zero
-/// included ("01"). lofty reads that text as a number, so the zero is lost
-/// unless the frame is read here.
-fn id3v2_track_number(path: &Path) -> Option<String> {
-    id3v2_text_frame(path, b"TRCK").and_then(|text| {
-        let number = text.split('/').next()?.trim().trim_matches('\0').trim();
-        let digits = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
-        digits.then(|| number.to_string())
-    })
-}
-
-/// Year from the frame the original uses: ID3v2.4 TDRC (Recorded date), or
-/// TYER on older tags. A full timestamp such as 2003-01-01 is trimmed to
-/// its four-digit year.
-fn id3v2_year(path: &Path) -> Option<String> {
-    for frame in [b"TDRC", b"TYER"] {
-        if let Some(text) = id3v2_text_frame(path, frame) {
-            let year = trim_year(&text);
-            if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) {
-                return Some(year);
-            }
+/// A TXXX body: encoding byte, description and value, each terminated in
+/// that encoding.
+fn id3v2_user_text(body: &[u8]) -> Option<(String, String)> {
+    let (&encoding, rest) = body.split_first()?;
+    match encoding {
+        0 => {
+            let end = rest.iter().position(|&b| b == 0)?;
+            let desc: String = rest[..end].iter().map(|&b| b as char).collect();
+            let value: String = rest[end + 1..]
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as char)
+                .collect();
+            Some((desc, value))
         }
+        3 => {
+            let end = rest.iter().position(|&b| b == 0)?;
+            let desc = String::from_utf8_lossy(&rest[..end]).into_owned();
+            let value = String::from_utf8_lossy(
+                rest[end + 1..].split(|&b| b == 0).next().unwrap_or(&[]),
+            )
+            .into_owned();
+            Some((desc, value))
+        }
+        1 | 2 => {
+            fn units16(bytes: &[u8], big_endian_default: bool) -> (bool, &[u8]) {
+                match bytes {
+                    [0xFF, 0xFE, r @ ..] => (false, r),
+                    [0xFE, 0xFF, r @ ..] => (true, r),
+                    _ => (big_endian_default, bytes),
+                }
+            }
+            let (be, units) = units16(rest, encoding == 2);
+            let mut i = 0;
+            let mut desc_end = None;
+            while i + 1 < units.len() {
+                let u = if be {
+                    u16::from_be_bytes([units[i], units[i + 1]])
+                } else {
+                    u16::from_le_bytes([units[i], units[i + 1]])
+                };
+                if u == 0 {
+                    desc_end = Some(i + 2);
+                    break;
+                }
+                i += 2;
+            }
+            let desc_end = desc_end?;
+            let desc = String::from_utf16_lossy(
+                &units[..desc_end - 2]
+                    .chunks_exact(2)
+                    .map(|p| {
+                        if be {
+                            u16::from_be_bytes([p[0], p[1]])
+                        } else {
+                            u16::from_le_bytes([p[0], p[1]])
+                        }
+                    })
+                    .collect::<Vec<u16>>(),
+            );
+            let (be2, units2) = units16(&units[desc_end..], be);
+            let value: Vec<u16> = units2
+                .chunks_exact(2)
+                .map(|p| {
+                    if be2 {
+                        u16::from_be_bytes([p[0], p[1]])
+                    } else {
+                        u16::from_le_bytes([p[0], p[1]])
+                    }
+                })
+                .take_while(|&u| u != 0)
+                .collect();
+            Some((desc, String::from_utf16_lossy(&value)))
+        }
+        _ => None,
     }
-    None
 }
 
 /// The text of an ID3v2 text frame body: an encoding byte, then the text.
@@ -944,6 +1022,7 @@ fn read_asf_file(path: &Path, info: asf::Info) -> MusicFile {
             .unwrap_or_default(),
         is_dir: false,
         tag_kind: "WMA".into(),
+        has_cover: false,
         fields,
         duration_secs: info.duration_secs,
         bitrate_kbps: info.bitrate_kbps,
@@ -958,7 +1037,16 @@ fn read_asf_file(path: &Path, info: asf::Info) -> MusicFile {
 }
 
 /// Read one file's tags and properties with lofty.
+/// Read one file's tags and properties with lofty.
 pub fn read_file(path: &Path) -> Option<MusicFile> {
+    read_file_opts(path, true)
+}
+
+/// Same, with `keep_cover` false the embedded art is not held in memory
+/// (`has_cover` still reports it; `read_cover` loads it on demand). Bulk
+/// scans of a large library use this so thousands of covers cannot pin
+/// gigabytes of image bytes in RAM.
+pub fn read_file_opts(path: &Path, keep_cover: bool) -> Option<MusicFile> {
     if let Some(info) = asf::read(path) {
         return Some(read_asf_file(path, info));
     }
@@ -980,6 +1068,18 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
         .unwrap_or(0);
 
     let tag = tagged.primary_tag().cloned();
+    let has_cover = tag.as_ref().map(|t| !t.pictures().is_empty()).unwrap_or(false);
+    // The raw ID3v2 frames the generic tag does not carry (raw TRCK text,
+    // TDRC/TYER, TXXX user texts), read in one pass.
+    let extras = if tag
+        .as_ref()
+        .map(|t| t.tag_type() == lofty::tag::TagType::Id3v2)
+        .unwrap_or(false)
+    {
+        id3v2_read_extras(path)
+    } else {
+        None
+    };
 
     let (tag_kind, mut fields, cover) = match &tag {
         Some(t) => {
@@ -1001,7 +1101,7 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
                 .or_else(|| t.track().map(|v| v.to_string()))
                 .unwrap_or_default();
             if t.tag_type() == lofty::tag::TagType::Id3v2 {
-                if let Some(raw) = id3v2_track_number(path) {
+                if let Some(raw) = extras.as_ref().and_then(|e| e.track.clone()) {
                     if raw.parse::<u32>().ok() == f.track.parse::<u32>().ok() {
                         f.track = raw;
                     }
@@ -1083,7 +1183,12 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
             // that, so read the raw frame before giving up on the year.
             f.year = trim_year(&f.year);
             if f.year.len() != 4 || !f.year.chars().all(|c| c.is_ascii_digit()) {
-                if let Some(raw_year) = id3v2_year(path) {
+                if let Some(raw_year) = extras
+                    .as_ref()
+                    .and_then(|e| e.year.clone())
+                    .map(|y| trim_year(&y))
+                    .filter(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()))
+                {
                     f.year = raw_year;
                 }
             }
@@ -1102,15 +1207,19 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
         None => (String::new(), TagFields::default(), None),
     };
     if tagged.file_type() == FileType::Mpeg {
-        if let Ok(mut file) = std::fs::File::open(path) {
-            if let Ok(mpeg) = MpegFile::read_from(&mut file, ParseOptions::new()) {
-                if let Some(id3) = mpeg.id3v2() {
-                    let text = |d: &str| id3.get_user_text(d).unwrap_or_default().to_string();
-                    fields.mb_album_status = text(MB_ALBUM_STATUS_TXXX);
-                    fields.mb_release_type = text(MB_RELEASE_TYPE_TXXX);
-                    fields.mb_album_release_country = text(MB_ALBUM_RELEASE_COUNTRY_TXXX);
-                }
-            }
+        if let Some(extras) = &extras {
+            let text = |desc: &str| {
+                extras
+                    .user_text
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| d == desc)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            fields.mb_album_status = text(MB_ALBUM_STATUS_TXXX);
+            fields.mb_release_type = text(MB_RELEASE_TYPE_TXXX);
+            fields.mb_album_release_country = text(MB_ALBUM_RELEASE_COUNTRY_TXXX);
         }
     }
 
@@ -1133,8 +1242,24 @@ pub fn read_file(path: &Path) -> Option<MusicFile> {
         // lofty's generic properties do not expose the mp3 VBR flag; the
         // original reads its own flag at item+0x34 (sub_ca0821).
         is_vbr: false,
-        cover,
+        has_cover,
+        cover: if keep_cover { cover } else { None },
     })
+}
+
+/// The embedded cover of a file, read on demand (see `read_file_opts`).
+pub fn read_cover(path: &Path) -> Option<(String, std::sync::Arc<Vec<u8>>)> {
+    let tagged: TaggedFile = Probe::open(path).ok()?.read().ok()?;
+    let t = tagged.primary_tag()?;
+    let p = t.pictures().first()?;
+    let mime = match p.mime_type() {
+        Some(MimeType::Jpeg) => "JPEG",
+        Some(MimeType::Png) => "PNG",
+        Some(MimeType::Bmp) => "BMP",
+        Some(MimeType::Gif) => "GIF",
+        _ => "Picture",
+    };
+    Some((mime.to_string(), std::sync::Arc::new(p.data().to_vec())))
 }
 
 /// Write the checked fields into the real file's tag and save it.
@@ -1759,6 +1884,7 @@ pub fn sample_file() -> MusicFile {
         name: "01 - Northern Lights.mp3".into(),
         is_dir: false,
         tag_kind: "ID3v2".into(),
+        has_cover: false,
         fields,
         duration_secs: 254.0,
         bitrate_kbps: 320,
@@ -1793,9 +1919,9 @@ mod track_zero_tests {
     fn mp3_track_keeps_its_leading_zero() {
         let path = std::env::temp_dir().join("tagrename-track-zero-test.mp3");
         std::fs::write(&path, id3v24_with_track(b"01/12")).unwrap();
-        assert_eq!(id3v2_track_number(&path).as_deref(), Some("01"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().track.as_deref(), Some("01/12"));
         std::fs::write(&path, id3v24_with_track(b"3")).unwrap();
-        assert_eq!(id3v2_track_number(&path).as_deref(), Some("3"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().track.as_deref(), Some("3"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1818,13 +1944,131 @@ mod track_zero_tests {
         out
     }
 
+    fn id3v23_file_with_frames(frames: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut out = b"ID3\x03\x00\x00".to_vec();
+        let frames_len: u32 = frames.iter().map(|f| f.len() as u32).sum();
+        out.extend_from_slice(&[
+            0,
+            ((frames_len >> 14) & 0x7f) as u8,
+            ((frames_len >> 7) & 0x7f) as u8,
+            (frames_len & 0x7f) as u8,
+        ]);
+        for frame in frames {
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    fn txxx_frame(encoding: u8, desc: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut body = vec![encoding];
+        body.extend_from_slice(desc);
+        // UTF-16 strings end with a two-byte terminator.
+        if encoding == 1 || encoding == 2 {
+            body.extend_from_slice(&[0, 0]);
+        } else {
+            body.push(0);
+        }
+        body.extend_from_slice(value);
+        if encoding == 1 || encoding == 2 {
+            body.extend_from_slice(&[0, 0]);
+        } else {
+            body.push(0);
+        }
+        let mut frame = b"TXXX".to_vec();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[test]
+    fn mp3_user_text_reads_utf8_utf16_and_utf16be() {
+        let path = std::env::temp_dir().join("tagrename-txxx-test.mp3");
+
+        // ISO-8859-1 (encoding 0) and UTF-8 (encoding 3) look the same here.
+        std::fs::write(
+            &path,
+            id3v23_file_with_frames(vec![txxx_frame(0, b"MusicBrainz Album Status", b"Promotion")]),
+        )
+        .unwrap();
+        let extras = id3v2_read_extras(&path).unwrap();
+        assert_eq!(
+            extras.user_text,
+            vec![("MusicBrainz Album Status".to_string(), "Promotion".to_string())]
+        );
+
+        // UTF-16 (encoding 1) with a BOM on the description and the value.
+        let utf16 = |text: &str| {
+            let mut out = vec![0xFF, 0xFE];
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+        std::fs::write(
+            &path,
+            id3v23_file_with_frames(vec![txxx_frame(
+                1,
+                &utf16("MusicBrainz Release Type"),
+                &utf16("Album"),
+            )]),
+        )
+        .unwrap();
+        let extras = id3v2_read_extras(&path).unwrap();
+        assert_eq!(
+            extras.user_text,
+            vec![("MusicBrainz Release Type".to_string(), "Album".to_string())]
+        );
+
+        // UTF-16BE (encoding 2), no BOM on either string.
+        let utf16be = |text: &str| {
+            let mut out = vec![];
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        };
+        std::fs::write(
+            &path,
+            id3v23_file_with_frames(vec![txxx_frame(
+                2,
+                &utf16be("SCRIPT"),
+                &utf16be("Latn"),
+            )]),
+        )
+        .unwrap();
+        let extras = id3v2_read_extras(&path).unwrap();
+        assert_eq!(extras.user_text, vec![("SCRIPT".to_string(), "Latn".to_string())]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_file_maps_user_text_to_the_musicbrainz_fields() {
+        let path = std::env::temp_dir().join("tagrename-mb-txxx-read-test.mp3");
+        let mut bytes = id3v23_file_with_frames(vec![
+            txxx_frame(3, b"MusicBrainz Album Status", b"Official"),
+            txxx_frame(3, b"MusicBrainz Release Type", b"Album"),
+            txxx_frame(3, b"SCRIPT", b"Latn"),
+        ]);
+        for _ in 0..400 {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend_from_slice(&[0u8; 413]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let fields = read_file(&path).unwrap().fields;
+        assert_eq!(fields.mb_album_status, "Official");
+        assert_eq!(fields.mb_release_type, "Album");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn mp3_year_reads_full_timestamp_from_tdrc() {
         let path = std::env::temp_dir().join("tagrename-year-tdrc-test.mp3");
         std::fs::write(&path, id3v23_with_text_frame(b"TDRC", b"2003-01-01")).unwrap();
-        assert_eq!(id3v2_year(&path).as_deref(), Some("2003"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().year.as_deref(), Some("2003-01-01"));
         std::fs::write(&path, id3v23_with_text_frame(b"TYER", b"1987")).unwrap();
-        assert_eq!(id3v2_year(&path).as_deref(), Some("1987"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().year.as_deref(), Some("1987"));
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -1911,7 +2155,7 @@ mod track_save_tests {
         fields.track_total.clear();
         save_fields(&path, &fields, &[Field::Track, Field::TrackTotal]).unwrap();
 
-        assert_eq!(id3v2_text_frame(&path, b"TRCK").as_deref(), Some("01"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().track.as_deref(), Some("01"));
         let after = read_file(&path).unwrap().fields;
         assert_eq!(after.track, "01");
         assert_eq!(after.track_total, "");
@@ -1939,7 +2183,7 @@ mod track_save_tests {
         fields.track_total = "14".into();
         save_fields(&path, &fields, &[Field::Track, Field::TrackTotal]).unwrap();
 
-        assert_eq!(id3v2_text_frame(&path, b"TRCK").as_deref(), Some("01/14"));
+        assert_eq!(id3v2_read_extras(&path).unwrap().track.as_deref(), Some("01/14"));
         let after = read_file(&path).unwrap().fields;
         assert_eq!(after.track, "01");
         assert_eq!(after.track_total, "14");
