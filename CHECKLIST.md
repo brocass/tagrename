@@ -363,3 +363,13 @@
   year/track/catalog/ISRC and the 600x600 JPEG cover through the new lazy
   path. Linux binary rebuilt, reinstalled and the dist tarball repackaged;
   Windows sources synced for the final 1.1.10 build.
+
+- Final Windows 1.1.10 packages (flat-scan round included; the preserved C:
+  cache made this an app-crate-only 3m 16s build):
+  Z:\Tag-Rename-1.1.10-windows-x64.zip SHA-256
+  86e8fc8703d23b2fee57e59f9aba096b96e12d0f506bf50344314e59a3d8eae6 and
+  Z:\Tag-Rename-1.1.10-setup.exe SHA-256
+  bf47ec6b5eb72f4d14a0dd09887e6fb61eb6a161bf8108b98cf4633801b2696f.
+  The zip's Tag-Rename.exe is byte-identical to the freshly built
+  Z:\tagrename-windows-build\target\release\tagrename.exe and carries the
+  version string and the background-save strings.
