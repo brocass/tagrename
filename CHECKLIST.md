@@ -318,3 +318,13 @@
   dist tarball repackaged. Windows sources synced; the Windows 1.1.10
   package will be rebuilt once the in-flight VM build finishes (its C: cache
   makes that an app-crate-only rebuild).
+
+- Windows final packages (rebuilt with the background-save fix; the C:
+  dependency cache made this an app-crate-only 3m 34s build):
+  Z:\Tag-Rename-1.1.10-windows-x64.zip SHA-256
+  1b35cf570da3d4d48693c589bed2570bea57f22bd99ff9c013c7a410a41c5c23 and
+  Z:\Tag-Rename-1.1.10-setup.exe SHA-256
+  62591c7fcec4f653d1648bf04e0be04b69f9f4ae4b2c990ccbc140ed9af7e939. Both
+  copied into the repo dist folder. The packaged exe was verified to contain
+  "Tag:Rename 1.1.10" and the new background-save strings
+  ("Still saving the previous changes...").
