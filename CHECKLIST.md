@@ -533,3 +533,15 @@
   panel edge. ~/.config/tagrename/columns.txt reset to 170 px.
 - 62 tests pass; Linux binary reinstalled after the app was closed, tarball
   repackaged, Windows sources synced.
+
+## Round: tick-gated editing restored in the group editors (2026-12-05)
+
+- User preference after using the always-editable multi editor: the group
+  tag editor and the Multi File Tag Editor tab must keep fields DISABLED
+  until their tick box is on (the original's behaviour). The always-
+  editable change from the multi-save round was reverted; auto_tick stays
+  as a safety net (inert while fields are gated) and the multi-save
+  semantics from the same round remain: a TICKED field writes its value to
+  every selected file even when the focused file already has it.
+- 62 tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

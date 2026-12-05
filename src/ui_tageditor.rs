@@ -205,6 +205,7 @@ fn field_row(
     width: f32,
 ) {
     let label = field.label();
+    let active = !ed.multi || ed.enabled.contains(&field);
 
     let _single_col_tab = matches!(ed.tab, 1 | 2 | 4);
     let label_w = if ed.tab == 1 {
@@ -250,6 +251,9 @@ fn field_row(
     let mut edited = value.clone();
     let mut changed = false;
     let resp = ui.scope(|ui| {
+        if !active {
+            ui.disable();
+        }
         match field {
         Field::Rating => {
             let stars = crate::tools::stars_from_rating(&value);
@@ -867,7 +871,14 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                                             }
                                         },
                                     );
-                                    rating_combo(ui, ed, combo_w);
+                                    if !ed.multi || ed.enabled.contains(&Field::Rating) {
+                                        rating_combo(ui, ed, combo_w);
+                                    } else {
+                                        ui.scope(|ui| {
+                                            ui.disable();
+                                            rating_combo(ui, ed, combo_w);
+                                        });
+                                    }
                                 });
 
                                 // Part of a compilation: title left-aligned,
@@ -904,11 +915,17 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                                     );
                                     {
                                         let mut val = ed.values.compilation == Some(true);
-                                        let vr = ui.checkbox(&mut val, "");
-                                        if vr.changed() {
-                                            ed.values.compilation = Some(val);
-                                            ed.auto_tick(Field::Compilation);
-                                        }
+                                        let vr = ui.scope(|ui| {
+                                            if ed.multi && !ed.enabled.contains(&Field::Compilation) {
+                                                ui.disable();
+                                            }
+                                            let vr = ui.checkbox(&mut val, "");
+                                            if vr.changed() {
+                                                ed.values.compilation = Some(val);
+                                                ed.auto_tick(Field::Compilation);
+                                            }
+                                            vr
+                                        }).inner;
                                     }
                                 });
                             }
