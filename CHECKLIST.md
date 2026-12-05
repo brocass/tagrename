@@ -520,3 +520,16 @@
   track of an album updates the album row's aggregate genre. 62 tests pass.
   Linux binary rebuilt, reinstalled, tarball repackaged; Windows sources
   synced.
+
+## Round: 1.1.11 and the Genre column layout (2026-12-05)
+
+- The multi-save/multi-value fixes were installed while the user's app
+  instance kept running, so the running binary predated them and the multi
+  editor still answered "Nothing to save" until a restart picked the new
+  build up. Version bumped to 1.1.11 so the title bar shows which build is
+  running.
+- The Genre column showed clipped values ("Electroni", "Technn"): the saved
+  column layout had the Genre column dragged to 900 px, pushing it past the
+  panel edge. ~/.config/tagrename/columns.txt reset to 170 px.
+- 62 tests pass; Linux binary reinstalled after the app was closed, tarball
+  repackaged, Windows sources synced.
