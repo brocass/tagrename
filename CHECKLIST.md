@@ -545,3 +545,22 @@
   every selected file even when the focused file already has it.
 - 62 tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: UTF-16 genre truncation in the raw TCON reader (2026-12-05)
+
+- Reported: the Underground Resistance "Interstellar Fugitives" album
+  (ID3v2.3, UTF-16 tags) displayed its genre as "Technn" in Tag:Rename
+  while the stored value is "Techno". Headless screenshot reproduced it.
+- Root cause in id3v2_text_values: the UTF-16 value splitter scanned for
+  two consecutive ZERO BYTES, but in UTF-16LE the last character's low
+  byte is 00 and the terminator starts with 00 - the scan matched the o's
+  own low byte plus the terminator, cut the segment mid-character, and
+  chunks_exact then dropped the orphan byte: "Techno" read as "Techn".
+  Every UTF-16 genre read through the raw frame reader lost its last
+  character this way.
+- Fix: split on zero 16-bit UNITS (chunks_exact(2)), not zero bytes.
+  Tests added: the exact UR frame body, a two-value UTF-16 frame
+  ("Techno"/"House"), and a trailing-space value (the space belongs to
+  the value; only the zero unit terminates). The probe now reads
+  genre="Techno" for the UR file. 65 tests pass; binary reinstalled,
+  tarball repackaged, Windows sources synced.

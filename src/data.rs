@@ -725,23 +725,22 @@ struct Id3v2Extras {
 fn id3v2_text_values(body: &[u8]) -> Vec<String> {
     let Some((&encoding, rest)) = body.split_first() else { return vec![] };
     let segments: Vec<&[u8]> = if encoding == 1 || encoding == 2 {
-        // UTF-16 values end with a two-byte terminator; ASCII-range UTF-16
-        // never contains two consecutive zero bytes mid-value.
+        // UTF-16 values end with a two-byte terminator. Split on zero
+        // UNITS, not zero bytes: in UTF-16LE the byte stream of "o" plus
+        // the terminator is 6f 00 00 00, and a byte-pair scan would match
+        // the o's own low byte and truncate the value mid-character.
         let mut parts = Vec::new();
         let mut start = 0;
-        let mut i = 0;
-        while i + 1 < rest.len() {
-            if rest[i] == 0 && rest[i + 1] == 0 {
-                if i > start {
-                    parts.push(&rest[start..i]);
+        for (idx, unit) in rest.chunks_exact(2).enumerate() {
+            let is_terminator = unit[0] == 0 && unit[1] == 0;
+            if is_terminator {
+                if idx * 2 > start {
+                    parts.push(&rest[start..idx * 2]);
                 }
-                start = i + 2;
-                i += 2;
-            } else {
-                i += 1;
+                start = idx * 2 + 2;
             }
         }
-        if start < rest.len() {
+        if start < rest.len() && rest.len() % 2 == 0 {
             parts.push(&rest[start..]);
         }
         parts
@@ -2499,5 +2498,51 @@ mod multi_value_genre_tests {
         let fields = read_file(&path).unwrap().fields;
         assert_eq!(fields.genre, "Gamma;Delta");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod tcon_debug {
+    use super::*;
+
+    #[test]
+    fn debug_tcon_values_utf16() {
+        // The exact TCON body from the UR file (UTF-16LE with BOM,
+        // trailing space, frame size 17).
+        let body: Vec<u8> = vec![
+            0x01, 0xff, 0xfe, 0x54, 0x00, 0x65, 0x00, 0x63, 0x00, 0x68, 0x00,
+            0x6e, 0x00, 0x6f, 0x00, 0x20, 0x00,
+        ];
+        let values = id3v2_text_values(&body);
+        println!("VALUES: {:?}", values);
+        assert_eq!(values, vec!["Techno ".to_string()]);
+    }
+
+    #[test]
+    fn debug_tcon_values_multi_utf16() {
+        // Two UTF-16 values in one frame: "Techno" and "House".
+        let body: Vec<u8> = vec![
+            0x01, 0xff, 0xfe, 0x54, 0x00, 0x65, 0x00, 0x63, 0x00, 0x68, 0x00,
+            0x6e, 0x00, 0x6f, 0x00, 0x00, 0x00, 0x48, 0x00, 0x6f, 0x00, 0x75,
+            0x00, 0x73, 0x00, 0x65, 0x00, 0x00, 0x00,
+        ];
+        let values = id3v2_text_values(&body);
+        println!("VALUES: {:?}", values);
+        assert_eq!(values, vec!["Techno".to_string(), "House".to_string()]);
+    }
+
+    #[test]
+    fn debug_tcon_values_trailing_space_utf16() {
+        // UTF-16 value with a trailing space before the terminator: the
+        // byte stream o(6f 00) space(20 00) terminator(00 00) must not
+        // truncate the value at the o's low byte. The space belongs to
+        // the value; only the zero unit terminates it.
+        let body: Vec<u8> = vec![
+            0x01, 0xff, 0xfe, 0x54, 0x00, 0x65, 0x00, 0x63, 0x00, 0x68, 0x00,
+            0x6e, 0x00, 0x6f, 0x00, 0x20, 0x00, 0x00, 0x00,
+        ];
+        let values = id3v2_text_values(&body);
+        println!("VALUES: {:?}", values);
+        assert_eq!(values, vec!["Techno ".to_string()]);
     }
 }
