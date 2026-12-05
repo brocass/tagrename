@@ -356,6 +356,8 @@ pub struct SaveJob {
 pub enum SaveEvent {
     /// The file's writes finished; the re-read result replaces the row.
     Reloaded { index: usize, path: PathBuf, file: MusicFile },
+    /// An album (folder) row re-aggregated after its files changed.
+    FolderRow(MusicFile),
     Say(String),
     Warn(String),
 }
@@ -1198,7 +1200,7 @@ impl App {
         std::thread::spawn(move || {
             let mut saved = 0usize;
             let mut errors: Vec<String> = Vec::new();
-            for job in jobs {
+            for job in &jobs {
                 let mut ok = true;
                 for op in &job.ops {
                     let result = match op {
@@ -1231,6 +1233,20 @@ impl App {
             if !errors.is_empty() {
                 let _ = tx.send(SaveEvent::Warn(errors.join("\n")));
             }
+            // The album (folder) rows above the changed files aggregate
+            // their tracks' fields; re-read them so the list shows the
+            // new values instead of stale aggregates.
+            let mut folders: Vec<PathBuf> = jobs
+                .iter()
+                .filter_map(|job| job.path.parent().map(|p| p.to_path_buf()))
+                .collect();
+            folders.sort();
+            folders.dedup();
+            for folder in folders {
+                if let Some(row) = data::read_folder_row(&folder) {
+                    let _ = tx.send(SaveEvent::FolderRow(row));
+                }
+            }
         });
         self.saving = Some(Saving { label: label.into(), rx });
     }
@@ -1245,6 +1261,15 @@ impl App {
                     // ran; only replace the row the job was queued for.
                     if index < self.files.len() && self.files[index].path == path {
                         self.files[index] = file;
+                    }
+                }
+                Ok(SaveEvent::FolderRow(row)) => {
+                    if let Some(i) = self
+                        .files
+                        .iter()
+                        .position(|f| f.is_dir && f.path == row.path)
+                    {
+                        self.files[i] = row;
                     }
                 }
                 Ok(SaveEvent::Say(msg)) => self.say(msg),
@@ -2692,6 +2717,88 @@ pub(crate) fn roots_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::filter_match;
+    use crate::data::Field;
+    use crate::ui::{App, FileWrite, SaveJob};
+
+    /// A background save refreshes the album (folder) row aggregate above
+    /// the changed files, so the list shows the new genre instead of the
+    /// stale pre-save value.
+    #[test]
+    fn background_save_refreshes_album_row_aggregate() {
+        use crate::ui::App as AppAlias;
+        let root = std::env::temp_dir().join("tagrename-folder-refresh-test");
+        let album_a = root.join("Artist").join("Album A");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&album_a).unwrap();
+        std::fs::create_dir_all(root.join("Artist").join("Album B")).unwrap();
+        for (dir, name) in [
+            (&album_a, "1 - One.wav"),
+            (&album_a, "2 - Two.wav"),
+            (&root.join("Artist").join("Album B"), "3 - Three.wav"),
+        ] {
+            std::fs::write(dir.join(name), silent_wav(1)).unwrap();
+        }
+
+        let mut app = AppAlias::new();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        let mut guard = 0;
+        while app.loading.is_some() {
+            app.poll_loading();
+            app.poll_saving();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "scan did not settle");
+        }
+        // Expand the artist folder so the album row exists.
+        app.toggle_row_expand(0);
+        let Some(album_row) = app
+            .files
+            .iter()
+            .position(|f| f.is_dir && f.path == album_a)
+        else {
+            panic!("album row not found after expansion");
+        };
+        assert_eq!(app.files[album_row].fields.genre, "", "no genres yet");
+        app.toggle_row_expand(album_row);
+
+        // Write a genre onto one file of Album A in the background.
+        let one_index = app
+            .files
+            .iter()
+            .position(|f| f.name == "1 - One.wav")
+            .expect("file row present");
+        app.start_save(
+            "test".to_string(),
+            vec![SaveJob {
+                index: one_index,
+                path: app.files[one_index].path.clone(),
+                keep_cover: false,
+                ops: vec![FileWrite::SaveFields {
+                    fields: {
+                        let mut f = app.files[one_index].fields.clone();
+                        f.set(Field::Genre, "Whitelist");
+                        f
+                    },
+                    checked: vec![Field::Genre],
+                }],
+            }],
+            |_done| "done".to_string(),
+        );
+        guard = 0;
+        while app.saving.is_some() {
+            app.poll_saving();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "save did not settle");
+        }
+
+        assert_eq!(
+            app.files[album_row].fields.genre, "Whitelist",
+            "the album row's aggregate must reflect the saved genre"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn filter_documented_examples() {

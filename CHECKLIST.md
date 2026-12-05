@@ -501,3 +501,22 @@
   /home/steven/Documents/genres.txt. The throwaway beets sweep DB
   (beets-sweep.blb) was deleted; the lastgenre sweep configs remain in
   docker/tidarr/config/ for reference.
+
+## Round: album-row aggregates refresh after background saves (2026-12-05)
+
+- Reported alongside the multi-value work: applying a genre to a selected
+  artist folder left the file list LOOKING unchanged - the Genre column was
+  clipped at the panel edge ("Electronic" read as "Electroni") and the
+  album (folder) rows kept their pre-save aggregate values ("Ambient",
+  "Electro;Electronic") while the underlying files were correct.
+- Verified the artist-folder multi-edit applied to all 196 files across
+  three pool disks (MP3s on disk1, FLACs on disk4/disk5 through mergerfs).
+- Fix: the save worker now re-reads the album row for each affected folder
+  (read_folder_row, off the UI thread) after the per-file jobs and sends it
+  as SaveEvent::FolderRow; poll_saving replaces the matching folder row.
+  Multi-file saves de-duplicate the folders, so a 196-file save refreshes
+  each album row once.
+- Test: background_save_refreshes_album_row_aggregate - a save onto one
+  track of an album updates the album row's aggregate genre. 62 tests pass.
+  Linux binary rebuilt, reinstalled, tarball repackaged; Windows sources
+  synced.
