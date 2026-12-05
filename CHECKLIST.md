@@ -472,3 +472,32 @@
 - Tests: 61 pass (new: multi-value genre read joins values; save writes the
   null-separated frame body verified at byte level). Linux binary rebuilt,
   reinstalled, tarball repackaged; Windows sources synced.
+
+## Round: whole-library genre normalization (2026-12-05)
+
+- normalize-genres.py (dry-run then --apply) over the whole library:
+  20,900 audio files scanned, 3,200 rewritten through the whitelist/alias
+  logic (unapproved genres dropped - New Wave, Psychedelic variants, Beat
+  Music, Merseybeat - casing fixed, capped at 4; 2,696 of them end with
+  exactly 4). Nothing was cleared: files whose genres resolve to nothing
+  are skipped (--empty keep). A verification dry-run afterwards confirmed
+  idempotency.
+- New scripts/split-joined-genres.py: converts the remaining single
+  semicolon-joined GENRE strings into proper multi-value frames (v2.4
+  TCON list, FLAC/MP4 value lists; v2.3 skipped). 9,034 files converted;
+  11,744 were already multi-value; CN is 109/109 multi-value at
+  "Electronic;Electro". Library genre distribution after: Electronic
+  12.8k, Rock 3.0k, IDM 2.6k, Ambient 2.0k, Techno 2.0k, Electro 1.9k ...
+  all whitelisted names.
+- normalize-genres.py also saves in the file's own tag version (no more
+  forced v2.3 downgrade) and gained --max (default 4) applied before the
+  change detection.
+- Post-Last.fm pipeline decision: beets lastgenre is retired (Last.fm API
+  now requires a Pro subscription; beets' bundled key is rejected on every
+  lookup and there is no override). Genre authority going forward is
+  normalize-genres.py (existing tags through whitelist/aliases) +
+  fill-genre-from-siblings.py (empty tags from album/artist) +
+  split-joined-genres.py (layout), all using
+  /home/steven/Documents/genres.txt. The throwaway beets sweep DB
+  (beets-sweep.blb) was deleted; the lastgenre sweep configs remain in
+  docker/tidarr/config/ for reference.
