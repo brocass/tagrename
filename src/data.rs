@@ -715,6 +715,48 @@ struct Id3v2Extras {
     track: Option<String>,
     year: Option<String>,
     user_text: Vec<(String, String)>,
+    genre_values: Vec<String>,
+}
+
+/// Decode a TCON body into its value list. ID3v2.4 stores several values
+/// in one frame, null-separated (UTF-16: two-byte terminators); v2.3 holds
+/// a single (possibly "/"-joined) value. Each value shares the frame's
+/// encoding byte.
+fn id3v2_text_values(body: &[u8]) -> Vec<String> {
+    let Some((&encoding, rest)) = body.split_first() else { return vec![] };
+    let segments: Vec<&[u8]> = if encoding == 1 || encoding == 2 {
+        // UTF-16 values end with a two-byte terminator; ASCII-range UTF-16
+        // never contains two consecutive zero bytes mid-value.
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i + 1 < rest.len() {
+            if rest[i] == 0 && rest[i + 1] == 0 {
+                if i > start {
+                    parts.push(&rest[start..i]);
+                }
+                start = i + 2;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if start < rest.len() {
+            parts.push(&rest[start..]);
+        }
+        parts
+    } else {
+        rest.split(|&b| b == 0).collect()
+    };
+    segments
+        .into_iter()
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| {
+            let mut framed = vec![encoding];
+            framed.extend_from_slice(seg);
+            id3v2_text(&framed)
+        })
+        .collect()
 }
 
 /// Read one text frame straight from an MP3's ID3v2 tag. lofty drops some
@@ -750,6 +792,7 @@ fn id3v2_read_extras(path: &Path) -> Option<Id3v2Extras> {
     let mut track = None;
     let mut year = None;
     let mut user_text: Vec<(String, String)> = Vec::new();
+    let mut genre_values: Vec<String> = Vec::new();
     while pos + 10 <= tag_end {
         let mut fh = [0u8; 10];
         if file.read_exact(&mut fh).is_err() || fh[0] == 0 {
@@ -763,6 +806,9 @@ fn id3v2_read_extras(path: &Path) -> Option<Id3v2Extras> {
             match &fh[0..4] {
                 b"TRCK" if track.is_none() => track = id3v2_text(&body),
                 b"TDRC" | b"TYER" if year.is_none() => year = id3v2_text(&body),
+                b"TCON" => genre_values.extend(
+                    id3v2_text_values(&body).into_iter().filter(|v| !v.is_empty()),
+                ),
                 b"TXXX" => {
                     if let Some((desc, value)) = id3v2_user_text(&body) {
                         user_text.push((desc, value));
@@ -773,7 +819,15 @@ fn id3v2_read_extras(path: &Path) -> Option<Id3v2Extras> {
         }
         file.seek(SeekFrom::Start(pos)).ok()?;
     }
-    Some(Id3v2Extras { track, year, user_text })
+    // Duplicate TCON frames (some writers emit several) contribute their
+    // values in order; repeats are dropped.
+    let mut unique: Vec<String> = Vec::new();
+    for value in genre_values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    Some(Id3v2Extras { track, year, user_text, genre_values: unique })
 }
 
 /// A TXXX body: encoding byte, description and value, each terminated in
@@ -1093,7 +1147,14 @@ pub fn read_file_opts(path: &Path, keep_cover: bool) -> Option<MusicFile> {
                 .unwrap_or_default()
                 .to_string();
             f.year = t.date().map(|d| d.year.to_string()).unwrap_or_default();
-            f.genre = t.genre().unwrap_or_default().into_owned();
+            // Multi-value TCON frames (several null-separated values, or
+            // duplicate frames) lose every value after the first through
+            // lofty's genre() - read the values from the raw frames instead.
+            f.genre = extras
+                .as_ref()
+                .filter(|e| !e.genre_values.is_empty())
+                .map(|e| e.genre_values.join(";"))
+                .unwrap_or_else(|| t.genre().unwrap_or_default().into_owned());
             f.comment = t.comment().unwrap_or_default().into_owned();
             f.track = t
                 .get_string(ItemKey::TrackNumber)
@@ -1286,8 +1347,44 @@ fn write_options() -> WriteOptions {
         .parse_options(ParseOptions::new().max_junk_bytes(SAVE_MAX_JUNK_BYTES))
 }
 
-fn write_id3v2_track_text(path: &Path, track: &str) -> Result<(), String> {
+/// Rewrite an MP3's genre as a proper ID3v2.4 multi-value TCON frame
+/// (separate values, null-separated in the frame) so genre browsers such
+/// as foobar2000 see each genre individually. ID3v2.3 has no multi-value
+/// convention, so those files keep one joined value.
+fn write_id3v2_genre_values(path: &Path, values: &[String]) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut head = [0u8; 10];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| e.to_string())?;
+    let v23 = &head[0..3] == *b"ID3" && head[3] == 3;
+
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut mpeg = MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|e| e.to_string())?;
+    drop(file);
+    let Some(id3) = mpeg.id3v2_mut() else {
+        return Ok(());
+    };
+    let id = FrameId::Valid(Cow::Borrowed("TCON"));
+    let _: Vec<_> = id3.remove(&id).collect();
+    let stored: String = if v23 {
+        values.join(";")
+    } else {
+        // ID3v2.4 multi-value: the values are null-separated in the frame
+        // body (with a trailing terminator, like the taggers that wrote
+        // these files).
+        format!("{}\0", values.join("\0"))
+    };
+    id3.insert(Frame::Text(TextInformationFrame::new(
+        id,
+        TextEncoding::UTF8,
+        stored,
+    )));
+    mpeg.save_to_path(path, write_options()).map_err(|e| e.to_string())
+}
+
+fn write_id3v2_track_text(path: &Path, track: &str) -> Result<(), String> {    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut mpeg = MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|e| e.to_string())?;
     drop(file);
     let Some(id3) = mpeg.id3v2_mut() else {
@@ -1726,8 +1823,7 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
                 path.display()
             )
         });
-    let res = res.and_then(|_| match (has(Field::Track), leading_digits(&fields.track)) {
-        (true, Some(v)) if v.len() > 1 && v.starts_with('0') && tagged.file_type() == FileType::Mpeg => {
+    let res = res.and_then(|_| match (has(Field::Track), leading_digits(&fields.track)) {        (true, Some(v)) if v.len() > 1 && v.starts_with('0') && tagged.file_type() == FileType::Mpeg => {
             // Keep the leading zero *and* an xx/xx total in the one ID3v2
             // TRCK frame. Writing only the number here was silently
             // undoing Format Track # to xx/xx for every padded track.
@@ -1742,6 +1838,23 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
             write_id3v2_track_text(path, &raw)
         }
         _ => Ok(()),
+    });
+    let res = res.and_then(|_| {
+        if tagged.file_type() == FileType::Mpeg && has(Field::Genre) {
+            let values: Vec<String> = fields
+                .genre
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            // An empty genre is handled by the main save; only a real list
+            // gets the multi-value layout.
+            if !values.is_empty() {
+                return write_id3v2_genre_values(path, &values);
+            }
+        }
+        Ok(())
     });
     let user_text = [
         (MB_ALBUM_STATUS_TXXX, &fields.mb_album_status, has(Field::MbAlbumStatus)),
@@ -2326,5 +2439,65 @@ mod real_file_probe {
             Some(f) => println!("PROBE OK: genre={:?} title={:?} has_cover={} kind={}", f.fields.genre, f.fields.title, f.has_cover, f.tag_kind),
             None => println!("PROBE FAILED: read_file returned None"),
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_value_genre_tests {
+    use super::*;
+
+    fn syncsafe(n: u32) -> [u8; 4] {
+        [(n >> 21) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]
+    }
+
+    /// An ID3v2.4 file whose TCON holds two null-separated values, the
+    /// layout Lidarr writes and the genre browsers want.
+    fn mp3_with_multivalue_genre() -> Vec<u8> {
+        let mut body = vec![0x03u8];
+        body.extend_from_slice(b"Alpha\x00Beta\x00");
+        let mut frames = b"TCON".to_vec();
+        frames.extend_from_slice(&syncsafe(body.len() as u32));
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&body);
+        let mut out = b"ID3\x04\x00\x00".to_vec();
+        out.extend_from_slice(&syncsafe(frames.len() as u32));
+        out.extend_from_slice(&frames);
+        for _ in 0..400 {
+            out.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            out.extend_from_slice(&[0u8; 413]);
+        }
+        out
+    }
+
+    #[test]
+    fn read_file_joins_multivalue_genres() {
+        let path = std::env::temp_dir().join("tagrename-mv-genre-read-test.mp3");
+        std::fs::write(&path, mp3_with_multivalue_genre()).unwrap();
+        let fields = read_file(&path).unwrap().fields;
+        assert_eq!(fields.genre, "Alpha;Beta", "both values must surface");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_writes_multivalue_genre_frame() {
+        let path = std::env::temp_dir().join("tagrename-mv-genre-write-test.mp3");
+        std::fs::write(&path, mp3_with_multivalue_genre()).unwrap();
+        let mut fields = read_file(&path).unwrap().fields;
+        fields.genre = "Gamma;Delta".into();
+        fields.title = "Retagged".into();
+        save_fields(&path, &fields, &[Field::Genre, Field::Title]).unwrap();
+
+        // The frame body must now hold the null-separated values.
+        let data = std::fs::read(&path).unwrap();
+        let tcon = data.windows(4).position(|w| w == b"TCON").unwrap();
+        let enc = data[tcon + 10];
+        assert_eq!(enc, 3, "UTF-8 encoding");
+        let body = &data[tcon + 11..tcon + 17];
+        assert_eq!(body, b"Gamma\x00");
+
+        // And the reader joins them back.
+        let fields = read_file(&path).unwrap().fields;
+        assert_eq!(fields.genre, "Gamma;Delta");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -441,3 +441,34 @@
   filtered to non-empty genres only (beet write "^genre::^$"); the
   sibling-fill runs first so every album has a whitelisted genre before
   lastgenre touches the DB.
+
+## Round: multi-value genre frames (2026-12-05)
+
+- foobar2000's Album list showed combined entries such as
+  "Ambient;Techno (2)" because the normalisation pipeline (normalize-genres,
+  the sibling-fill script and Tag:Rename's lofty save) wrote GENRE as ONE
+  semicolon-joined string, while foobar splits only proper ID3v2.4
+  multi-value frames. A six-file test matrix
+  (/home/steven/genre-format-test) confirmed foobar splits a null-separated
+  multi-value TCON frame and displays it as "Alpha, Beta" in Properties,
+  and does NOT split ";", "//", "/" or "; " inside a single value (also
+  disproving a "//" divider theory).
+- Tag:Rename's reader was losing multi-value genres entirely: lofty's
+  genre() returns only the FIRST value of a multi-value TCON frame (and the
+  last frame for duplicate TCONs) - the same files Lidarr rewrote displayed
+  just their first genre in the app.
+- Fixes:
+  - data.rs id3v2_read_extras now also collects every TCON value
+    (id3v2_text_values decodes null-separated UTF-8/Latin-1 and UTF-16
+    values, deduped across duplicate frames); read_file joins them with ";"
+    so the app shows "Alpha;Beta" for a multi-value file.
+  - save_fields for MP3s with Genre ticked now rewrites TCON as a proper
+    multi-value frame (write_id3v2_genre_values: values null-separated with
+    a trailing terminator; ID3v2.3 files keep one joined value; ID3v2.4
+    version preserved).
+  - normalize-genres.py and fill-genre-from-siblings.py write the values
+    list (multi-value for v2.4, joined for v2.3), and normalize-genres caps
+    the list at --max (default 4, applied before the change detection).
+- Tests: 61 pass (new: multi-value genre read joins values; save writes the
+  null-separated frame body verified at byte level). Linux binary rebuilt,
+  reinstalled, tarball repackaged; Windows sources synced.
