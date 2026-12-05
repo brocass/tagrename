@@ -2291,3 +2291,40 @@ mod asf_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod real_file_repro {
+    use super::*;
+
+    // Manual reproduction harness: run with
+    //   TAGRENAME_REPRO_FILE=<path> TAGRENAME_REPRO_GENRE=<genre> cargo test real_file_repro -- --nocapture
+    #[test]
+    fn repro_save_genre() {
+        let path = match std::env::var("TAGRENAME_REPRO_FILE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => return,
+        };
+        let genre = std::env::var("TAGRENAME_REPRO_GENRE").unwrap_or_default();
+        let mut fields = read_file(&path).unwrap().fields;
+        println!("BEFORE: genre={:?} tag_kind={:?}", fields.genre, "mp3");
+        fields.genre = genre.clone();
+        save_fields(&path, &fields, &[Field::Genre]).unwrap();
+        let after = read_file(&path).unwrap().fields;
+        println!("AFTER: genre={:?}", after.genre);
+        assert_eq!(after.genre, genre);
+    }
+}
+
+#[cfg(test)]
+mod real_file_probe {
+    use super::*;
+    #[test]
+    fn probe_pool_file_read_only() {
+        let Some(p) = std::env::var_os("TAGRENAME_PROBE_FILE") else { return };
+        let path = PathBuf::from(p);
+        match read_file_opts(&path, true) {
+            Some(f) => println!("PROBE OK: genre={:?} title={:?} has_cover={} kind={}", f.fields.genre, f.fields.title, f.has_cover, f.tag_kind),
+            None => println!("PROBE FAILED: read_file returned None"),
+        }
+    }
+}

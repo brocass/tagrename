@@ -399,3 +399,45 @@
   it; single save still skips unchanged values; auto-tick ticks a Track
   pair's total too. 57 tests pass. Linux rebuilt, reinstalled, tarball
   repackaged; sources synced to the Windows tree.
+
+## Round: library-wide genre repair with beets lastgenre (2026-12-05)
+
+- Goal after the Lidarr tag war: normalize the whole library's genres to the
+  user's whitelist (38 approved genres + 309 alias mappings, exported from
+  the retired Aurral plugin to
+  /home/steven/Documents/genre-whitelist-settings.txt), maximum 4 genres per
+  album.
+- Tools built:
+  - scripts/fill-genre-from-siblings.py: fills empty GENRE tags from an
+    album's own tracks (whitelisted, first-seen order, capped), with
+    --artist-fallback for albums whose siblings were all stripped (CN's Nu +
+    Obscure Research). Saves in the file's own tag version (v2.4 stays 2.4),
+    restores mtimes. Reuses normalize-genres.py's whitelist/alias logic.
+  - Tidarr beets sweep config (docker/tidarr/config/sweep-{config.yml,
+    whitelist.txt,c14n.yaml}): beets lastgenre with count: 4, the user's
+    whitelist, a canonical tree generated from their alias mappings
+    (children lowercase; find_parents matches candidate.lower() against
+    them), force: yes, keep_existing: yes, source: album.
+- Lidarr's "All files; keep in sync with MusicBrainz" tag setting was
+  identified (via its own AudioTagService debug logs) as the writer that had
+  stripped genres from 27 CN tracks and more SAULT/other files, one file per
+  ~20-50 s. The user switched it to stop the bleed; the exact replacement
+  value chosen by them for the Lidarr setting is their call ("New files" or
+  "Never").
+- Results: CN back to 109/109 "Electronic;Electro". Whole-library
+  sibling-fill: 88 empty tracks filled, 20,329 already whitelisted-clean,
+  17 albums with no whitelisted source left untouched (their non-whitelisted
+  genres preserved).
+- beets lastgenre sweep over 2,395 albums ran but contributed nothing:
+  Last.fm rejects beets' bundled shared API key with "Pro Required" on every
+  lookup (artist/album/track). Until the user supplies a working Last.fm API
+  key (beets hardcodes it in beets/plugins.py LASTFM_KEY - no config option;
+  patching inside the tidarr container would be lost on image updates), the
+  sweep is keep-existing-only and the guarded write was skipped. The
+  throwaway sweep DB (beets-sweep.blb) should be deleted before any retry
+  because the sweep emptied 1,419 album genres in it.
+- Safety note encoded in the run order: albums where lastgenre resolves to
+  nothing end up with an empty genre in the DB, so the final write is
+  filtered to non-empty genres only (beet write "^genre::^$"); the
+  sibling-fill runs first so every album has a whitelisted genre before
+  lastgenre touches the DB.
