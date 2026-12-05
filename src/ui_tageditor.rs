@@ -61,6 +61,27 @@ pub struct TagEditor {
     pub slack: egui::Vec2,
 }
 
+impl TagEditor {
+    /// In multi mode, editing a field ticks its own box — typing into a
+    /// field marks it for the save, like the original's multi editor. The
+    /// xx/yy companion of a Track/Disc pair ticks with it.
+    fn auto_tick(&mut self, field: Field) {
+        if !self.multi || self.enabled.contains(&field) {
+            return;
+        }
+        self.enabled.push(field);
+        match field {
+            Field::Track if !self.enabled.contains(&Field::TrackTotal) => {
+                self.enabled.push(Field::TrackTotal)
+            }
+            Field::Disc if !self.enabled.contains(&Field::DiscTotal) => {
+                self.enabled.push(Field::DiscTotal)
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Height of the custom top bar, and the width of each of its two buttons.
 const TITLE_H: f32 = 34.0;
 const TITLE_BTN_W: f32 = 30.0;
@@ -173,6 +194,7 @@ fn rating_combo(ui: &mut Ui, ed: &mut TagEditor, width: f32) {
         });
     if changed {
         ed.values.set(Field::Rating, &edited);
+        ed.auto_tick(Field::Rating);
     }
 }
 
@@ -183,7 +205,7 @@ fn field_row(
     width: f32,
 ) {
     let label = field.label();
-    let active = !ed.multi || ed.enabled.contains(&field);
+
     let _single_col_tab = matches!(ed.tab, 1 | 2 | 4);
     let label_w = if ed.tab == 1 {
         (width * 0.42).clamp(210.0, 250.0)
@@ -228,9 +250,6 @@ fn field_row(
     let mut edited = value.clone();
     let mut changed = false;
     let resp = ui.scope(|ui| {
-        if !active {
-            ui.disable();
-        }
         match field {
         Field::Rating => {
             let stars = crate::tools::stars_from_rating(&value);
@@ -273,6 +292,7 @@ fn field_row(
                 .inner;
             if r.changed() {
                 ed.values.set(field, &edited);
+                ed.auto_tick(field);
             }
             Some(r)
         }
@@ -298,6 +318,7 @@ fn field_row(
                     ed.values.disc = v;
                     ed.values.disc_total = total;
                 }
+                ed.auto_tick(field);
             }
             Some(r)
         }
@@ -306,6 +327,7 @@ fn field_row(
             let r = ui.add_sized([18.0, 20.0], egui::Checkbox::new(&mut on, ""));
             if r.changed() {
                 ed.values.compilation = Some(on);
+                ed.auto_tick(field);
             }
             Some(r)
         }
@@ -816,8 +838,6 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                                 let combo_w = (col_w - value_x - 4.0).clamp(60.0, 90.0);
 
                                 // Rating: label left-aligned, narrow dropdown.
-                                let rating_active =
-                                    !ed.multi || ed.enabled.contains(&Field::Rating);
                                 ui.horizontal(|ui| {
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(value_x, 20.0),
@@ -847,20 +867,11 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                                             }
                                         },
                                     );
-                                    if !rating_active {
-                                        ui.scope(|ui| {
-                                            ui.disable();
-                                            rating_combo(ui, ed, combo_w);
-                                        });
-                                    } else {
-                                        rating_combo(ui, ed, combo_w);
-                                    }
+                                    rating_combo(ui, ed, combo_w);
                                 });
 
                                 // Part of a compilation: title left-aligned,
                                 // tick starting at the same x as the dropdown.
-                                let comp_active = !ed.multi
-                                    || ed.enabled.contains(&Field::Compilation);
                                 ui.horizontal(|ui| {
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(value_x, 20.0),
@@ -891,20 +902,12 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                                             }
                                         },
                                     );
-                                    if !comp_active {
-                                        ui.scope(|ui| {
-                                            ui.disable();
-                                            let mut val = ed.values.compilation == Some(true);
-                                            let vr = ui.checkbox(&mut val, "");
-                                            if vr.changed() {
-                                                ed.values.compilation = Some(val);
-                                            }
-                                        });
-                                    } else {
+                                    {
                                         let mut val = ed.values.compilation == Some(true);
                                         let vr = ui.checkbox(&mut val, "");
                                         if vr.changed() {
                                             ed.values.compilation = Some(val);
+                                            ed.auto_tick(Field::Compilation);
                                         }
                                     }
                                 });
@@ -1186,7 +1189,13 @@ fn save_current(app: &mut App, ed: &mut TagEditor) {
         if *f == Field::Compilation {
             continue;
         }
-        if ed.multi && !ed.enabled.contains(f) {
+        if ed.multi {
+            // Multi mode writes exactly the ticked fields, whether or not
+            // the focused file's value differs — the point is to give the
+            // same value to every selected file (genres differ per album).
+            if ed.enabled.contains(f) {
+                values.push((*f, ed.values.get(*f).to_string()));
+            }
             continue;
         }
         let now = ed.values.get(*f).to_string();
@@ -1196,7 +1205,9 @@ fn save_current(app: &mut App, ed: &mut TagEditor) {
         }
     }
     let compilation_on = !ed.multi || ed.enabled.contains(&Field::Compilation);
-    let compilation = if ed.values.compilation != ed.original.compilation && compilation_on {
+    let compilation = if compilation_on
+        && (ed.multi || ed.values.compilation != ed.original.compilation)
+    {
         ed.values.compilation
     } else {
         None
@@ -1308,5 +1319,71 @@ pub fn stage_cover(app: &mut App, bytes: Vec<u8>) {
         };
         ed.cover_staged = Some((mime.to_string(), std::sync::Arc::new(bytes)));
         ed.cover_removed = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{sample_file, Field};
+
+    fn app_with_rows(genres: [&str; 3]) -> App {
+        let mut app = App::new();
+        for (i, genre) in genres.iter().enumerate() {
+            let mut f = sample_file();
+            f.fields.genre = (*genre).to_string();
+            app.files.push(f);
+            app.checked.push(true);
+        }
+        app.focused = Some(0);
+        app
+    }
+
+    /// The reported bug: selecting tracks from several albums (different
+    /// genres) and typing one genre for all of them saved nothing, because
+    /// multi mode only wrote fields whose value differed from the focused
+    /// file's. A ticked field writes its value to every selected file
+    /// whether or not the focused file already has it.
+    #[test]
+    fn multi_save_writes_a_ticked_field_even_when_the_focused_file_has_it() {
+        let mut app = app_with_rows(["Soul;R&B;Funk;Jazz", "Techno", ""]);
+        let mut ed = TagEditor::open(&mut app);
+        assert!(ed.multi);
+        ed.enabled = vec![Field::Genre];
+        ed.values.set(Field::Genre, "Soul;R&B;Funk;Jazz");
+        save_current(&mut app, &mut ed);
+        let results = app.dlg.take_results();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].multi);
+        assert_eq!(results[0].values, vec![(Field::Genre, "Soul;R&B;Funk;Jazz".to_string())]);
+    }
+
+    /// Single-file mode keeps the original semantics: only changed values
+    /// are written.
+    #[test]
+    fn single_save_skips_values_that_did_not_change() {
+        let mut app = app_with_rows(["Techno", "Techno", "Techno"]);
+        let mut ed = TagEditor::open(&mut app);
+        ed.multi = false;
+        ed.enabled.clear();
+        ed.values.set(Field::Genre, "Techno");
+        save_current(&mut app, &mut ed);
+        assert!(app.dlg.take_results().is_empty(), "no change, no save");
+    }
+
+    /// Typing into a field ticks it (with the xx/yy companion of a pair).
+    #[test]
+    fn editing_a_field_ticks_it_in_multi_mode() {
+        let mut app = app_with_rows(["", "", ""]);
+        let mut ed = TagEditor::open(&mut app);
+        ed.auto_tick(Field::Genre);
+        assert!(ed.enabled.contains(&Field::Genre));
+        ed.auto_tick(Field::Track);
+        assert!(ed.enabled.contains(&Field::Track));
+        assert!(ed.enabled.contains(&Field::TrackTotal));
+        assert!(
+            ed.enabled.contains(&Field::Genre),
+            "ticking another field keeps the old ticks"
+        );
     }
 }

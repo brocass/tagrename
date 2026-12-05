@@ -520,7 +520,7 @@ impl Dialogs {
         }
     }
 
-    fn take_results(&mut self) -> Vec<crate::ui_tageditor::EditorResult> {
+    pub(crate) fn take_results(&mut self) -> Vec<crate::ui_tageditor::EditorResult> {
         std::mem::take(&mut self.results)
     }
 }

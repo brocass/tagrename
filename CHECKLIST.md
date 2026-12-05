@@ -373,3 +373,29 @@
   The zip's Tag-Rename.exe is byte-identical to the freshly built
   Z:\tagrename-windows-build\target\release\tagrename.exe and carries the
   version string and the background-save strings.
+
+## Round: Multi File Tag Editor saves nothing until every field is ticked (2026-12-05)
+
+- Reported: selecting all tracks from an artist folder (several albums with
+  different genres), typing "Soul;R&B;Funk;Jazz" into Genre and saving
+  answered "Nothing to save. Tick the fields you want to change first (all
+  start off)." — on every such group of files.
+- Two gaps, both fixed in the Tag Editor's multi mode and in the Multi File
+  Tag Editor tab:
+  1. A field's edit box was disabled until its tick box was turned on, and
+     nothing ever ticked it, so typing did nothing and Save had no values.
+     Fields are now always editable, and editing a field ticks it (with the
+     xx/yy companion of a Track/Disc pair; TagEditor::auto_tick), like the
+     original's multi editor.
+  2. Multi mode only wrote fields whose value differed from the focused
+     file's — so a group whose focused track already had the target genre
+     saved nothing even when ticked. Ticked fields now write their value to
+     every selected file regardless of the focused file's value (that is
+     the "make them all the same" case); single-file mode keeps the
+     changed-only semantics. MusicBrainz Album Status / Release Type /
+     Album Release Country ticked in multi mode now also write their
+     (possibly unchanged) value.
+- Tests: multi save writes a ticked field even when the focused file has
+  it; single save still skips unchanged values; auto-tick ticks a Track
+  pair's total too. 57 tests pass. Linux rebuilt, reinstalled, tarball
+  repackaged; sources synced to the Windows tree.

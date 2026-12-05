@@ -179,11 +179,7 @@ pub fn multi_editor_tab(ui: &mut Ui, app: &mut App) {
                         for slot in app.multi_checked.iter_mut() {
                             let field = slot.0;
                             ui.checkbox(&mut slot.1, field.label());
-                            let enabled = slot.1;
                             ui.scope(|ui| {
-                                if !enabled {
-                                    ui.disable();
-                                }
                                 let value = app.multi_values.get(field).to_string();
                                 let mut edited = value.clone();
                                 let r = ui.add(
@@ -194,6 +190,9 @@ pub fn multi_editor_tab(ui: &mut Ui, app: &mut App) {
                                 let _ = r;
                                 if edited != value {
                                     app.multi_values.set(field, &edited);
+                                    // Editing a field ticks it for the save,
+                                    // like the original's multi editor.
+                                    slot.1 = true;
                                 }
                             });
                             ui.end_row();
