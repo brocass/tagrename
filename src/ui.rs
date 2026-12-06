@@ -906,7 +906,11 @@ impl App {
                 }
             }
         }
-        children.sort();
+        // Case-insensitive ordering, so lowercase artist names sit at
+        // their alphabetical letter instead of after the uppercase ones.
+        children.sort_by_key(|p| {
+            p.file_name().map(|n| n.to_string_lossy().to_lowercase())
+        });
         children
     }
 
@@ -920,7 +924,9 @@ impl App {
             .or_else(|| self.folder.as_deref());
         let mut roots = self.roots.clone();
         roots.extend(crate::places::initial_roots());
-        roots.sort();
+        roots.sort_by_key(|r| {
+            r.file_name().map(|n| n.to_string_lossy().to_lowercase())
+        });
         roots.dedup();
         let siblings = match current {
             None => roots,

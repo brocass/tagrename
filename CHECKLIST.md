@@ -564,3 +564,14 @@
   the value; only the zero unit terminates). The probe now reads
   genre="Techno" for the UR file. 65 tests pass; binary reinstalled,
   tarball repackaged, Windows sources synced.
+
+## Round: case-insensitive folder tree ordering (2026-12-06)
+
+- Reported: the folder tree sorted artist folders byte-wise, so lowercase
+  names ("april june", "berlioz", "syr.electric") grouped after every
+  uppercase name, following "_-Ziq".
+- tree_children, jump_tree_letter's roots and the tree panel's root list
+  now sort by the lowercased file name, so lowercase artists sit at their
+  alphabetical letter. The file list already sorted case-insensitively.
+- 65 tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

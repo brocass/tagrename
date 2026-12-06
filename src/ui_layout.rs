@@ -887,7 +887,9 @@ fn folder_roots(app: &App) -> Vec<std::path::PathBuf> {
             roots.extend(chain);
         }
     }
-    roots.sort();
+    roots.sort_by_key(|r| {
+        r.file_name().map(|n| n.to_string_lossy().to_lowercase())
+    });
     roots.dedup();
     roots
 }
