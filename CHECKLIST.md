@@ -575,3 +575,20 @@
   alphabetical letter. The file list already sorted case-insensitively.
 - 65 tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: right-aligned scrollbars and the Subfolders column (2026-12-06)
+
+- The scroll bars sat inside a reserved gutter (egui's non-floating scroll
+  style plus the panel's inner margin), leaving a gap at the panel edge.
+  The theme now sets spacing.scroll.floating = true with zero content and
+  outer margins, so scroll bars float fully right-aligned over the content
+  edge (folders panel, main list, every scroll area).
+- New "Subfolders" column (last position, id 12): folder rows show how
+  many direct subfolders they contain (albums under an artist), file rows
+  show 0. MusicFile carries subfolder_count, read_folder_row counts the
+  direct subdirectories while scanning, the sort key is the zero-padded
+  count (click the header twice for "most subfolders first"), and the
+  filter dropdown gained "Subfolders". Existing saved column layouts keep
+  their widths; the new column appears automatically.
+- 66 tests pass (new: folder_row_counts_direct_subfolders). Linux binary
+  reinstalled, tarball repackaged, Windows sources synced.

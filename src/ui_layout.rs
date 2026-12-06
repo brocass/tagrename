@@ -977,7 +977,7 @@ fn tree_node(
     }
 }
 
-pub const COLS: [(&str, f32, SortColumn); 12] = [
+pub const COLS: [(&str, f32, SortColumn); 13] = [
     ("File Name", 250.0, SortColumn::Name),
     ("Artist", 140.0, SortColumn::Artist),
     ("Title", 170.0, SortColumn::Title),
@@ -992,6 +992,7 @@ pub const COLS: [(&str, f32, SortColumn); 12] = [
     ("Bitrate", 60.0, SortColumn::Bitrate),
     ("Size", 62.0, SortColumn::Size),
     ("Hz", 52.0, SortColumn::Hz),
+    ("Subfolders", 74.0, SortColumn::Subfolders),
 ];
 
 /// The default column layout: every column shown, in the table's order.

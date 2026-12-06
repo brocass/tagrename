@@ -65,6 +65,7 @@ pub const FILTER_FIELDS: &[&str] = &[
     "Bitrate",
     "Time",
     "Hz", // case 0x83d881: the sample rate, DSD names or the raw number
+    "Subfolders",
     "BPM",
     "Copyright",
     "URL",
@@ -297,6 +298,7 @@ pub enum SortColumn {
     Bitrate,
     Size,
     Hz,
+    Subfolders,
 }
 
 /// One file-list column: its index in the column table, its width in
@@ -1421,6 +1423,8 @@ impl App {
                 11_289_600 => "DSD256".to_string(),
                 r => r.to_string(),
             }),
+            // Folder rows only; files report 0.
+            "Subfolders" => FilterValue::Text(f.subfolder_count.to_string()),
             "BPM" => txt(f.fields.get(Bpm)),
             "Copyright" => txt(f.fields.get(Copyright)),
             "URL" => txt(f.fields.get(Url)),
@@ -1481,6 +1485,9 @@ impl App {
                     SortColumn::Bitrate => format!("{:05}", f.bitrate_kbps),
                     SortColumn::Size => format!("{:012}", f.size_bytes),
                     SortColumn::Hz => format!("{:08}", f.sample_rate),
+                    // Folder rows only; zero-padded so "most subfolders"
+                    // sorts predictably in both directions.
+                    SortColumn::Subfolders => format!("{:04}", f.subfolder_count),
                 }
             };
             if asc {

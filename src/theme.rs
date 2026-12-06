@@ -728,6 +728,12 @@ pub fn install(ctx: &Context) {
         egui::FontId::proportional(13.5),
     );
 
+    // Scroll bars float over the content edge, fully right-aligned,
+    // instead of sitting inside a reserved gutter.
+    style.spacing.scroll.floating = true;
+    style.spacing.scroll.content_margin = egui::Margin::same(0);
+    style.spacing.scroll.bar_outer_margin = 0.0;
+
     ctx.set_style_of(base, style);
 }
 

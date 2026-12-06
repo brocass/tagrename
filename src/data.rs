@@ -533,6 +533,9 @@ pub struct MusicFile {
     /// True when the bitrate is variable: the original prefixes %0 with
     /// "VBR" for such files (flag at item+0x34, sub_ca0821).
     pub is_vbr: bool,
+    /// Folder rows only: how many direct subfolders the folder contains
+    /// (albums under an artist). Files report 0.
+    pub subfolder_count: u32,
     /// True when the file has an embedded cover, even when `cover` is
     /// None. Bulk scans leave the bytes out (thousands of files would
     /// otherwise pin hundreds of megabytes of art in memory) and the
@@ -610,6 +613,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     // total size. Reading a bounded number keeps opening a big library
     // responsive; deeper folders are aggregated when they are expanded.
     let mut count = 0usize;
+    let mut subfolder_count = 0u32;
     let mut duration = 0.0f64;
     let mut size = 0u64;
     let mut bitrate_sum = 0u64;
@@ -621,6 +625,10 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     if let Ok(rd) = std::fs::read_dir(path) {
         for entry in rd.flatten().take(400) {
             let p = entry.path();
+            if p.is_dir() {
+                subfolder_count += 1;
+                continue;
+            }
             if !p.is_file() || !is_audio_file(&p) {
                 continue;
             }
@@ -670,6 +678,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
         size_bytes: size,
         modified_secs,
         is_vbr: false,
+        subfolder_count,
         cover: None,
     })
 }
@@ -1076,6 +1085,7 @@ fn read_asf_file(path: &Path, info: asf::Info) -> MusicFile {
         is_dir: false,
         tag_kind: "WMA".into(),
         has_cover: false,
+        subfolder_count: 0,
         fields,
         duration_secs: info.duration_secs,
         bitrate_kbps: info.bitrate_kbps,
@@ -1302,6 +1312,7 @@ pub fn read_file_opts(path: &Path, keep_cover: bool) -> Option<MusicFile> {
         // lofty's generic properties do not expose the mp3 VBR flag; the
         // original reads its own flag at item+0x34 (sub_ca0821).
         is_vbr: false,
+        subfolder_count: 0,
         has_cover,
         cover: if keep_cover { cover } else { None },
     })
@@ -1997,6 +2008,7 @@ pub fn sample_file() -> MusicFile {
         is_dir: false,
         tag_kind: "ID3v2".into(),
         has_cover: false,
+        subfolder_count: 0,
         fields,
         duration_secs: 254.0,
         bitrate_kbps: 320,
@@ -2544,5 +2556,43 @@ mod tcon_debug {
         let values = id3v2_text_values(&body);
         println!("VALUES: {:?}", values);
         assert_eq!(values, vec!["Techno ".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod subfolder_count_tests {
+    use super::*;
+
+    #[test]
+    fn folder_row_counts_direct_subfolders() {
+        let root = std::env::temp_dir().join("tagrename-subfolder-count-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Album A")).unwrap();
+        std::fs::create_dir_all(root.join("Album B")).unwrap();
+        std::fs::create_dir_all(root.join("Album C").join("nested")).unwrap();
+        std::fs::write(root.join("loose.wav"), silent_wav_for_test(1)).unwrap();
+        let row = read_folder_row(&root).unwrap();
+        assert_eq!(row.subfolder_count, 3, "direct subfolders only (Album C's nested child is not direct)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn silent_wav_for_test(secs: u32) -> Vec<u8> {
+        let samples = 44_100 * secs;
+        let data_len = samples * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&88_200u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(out.len() + data_len as usize, 0);
+        out
     }
 }
