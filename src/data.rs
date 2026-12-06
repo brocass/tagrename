@@ -2596,3 +2596,23 @@ mod subfolder_count_tests {
         out
     }
 }
+
+#[cfg(test)]
+mod scan_repro {
+    use super::*;
+
+    // TAGRENAME_SCAN_TEST=<library root> cargo test scan_repro_sub -- --nocapture
+    // (runs the checkbox flow's folder scan over the real library)
+    #[test]
+    fn scan_repro_sub() {
+        let Some(root) = std::env::var_os("TAGRENAME_SCAN_TEST") else { return };
+        let root = PathBuf::from(root);
+        let start = std::time::Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rows = crate::ui::scan_folder_rows_pub(&root, true, &tx);
+            println!("sub rows: {}", rows.len());
+        });
+        println!("scan finished in {:?} (ok={})", start.elapsed(), result.is_ok());
+    }
+}

@@ -1235,7 +1235,7 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                 } else {
                     app.files[i].sample_rate.to_string()
                 };
-                let cells: [String; 12] = [
+                let cells: [String; 13] = [
                     name,
                     app.files[i].fields.artist.clone(),
                     app.files[i].fields.title.clone(),
@@ -1252,6 +1252,13 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                     bitrate_text,
                     app.files[i].size_text(),
                     hz_text,
+                    // Subfolders: a folder row shows its direct subfolder
+                    // count; file rows and childless folders stay blank.
+                    if app.files[i].is_dir && app.files[i].subfolder_count > 0 {
+                        app.files[i].subfolder_count.to_string()
+                    } else {
+                        String::new()
+                    },
                 ];
                 let bg = if focused {
                     c_selected()

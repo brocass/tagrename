@@ -592,3 +592,18 @@
   their widths; the new column appears automatically.
 - 66 tests pass (new: folder_row_counts_direct_subfolders). Linux binary
   reinstalled, tarball repackaged, Windows sources synced.
+
+## Round: crash fix for the Subfolders column (2026-12-06)
+
+- Reported: the app crashed as soon as Search Subfolders was enabled.
+  Reproduced headlessly (TAGRENAME_SEARCH_SUBFOLDERS=1 preset plus a launch
+  path): the row renderer builds a fixed cells array per row and the new
+  Subfolders column made the column table 13 wide while the cells array
+  stayed 12 - the first row render indexed out of bounds.
+- Fix: the cells array gained the 13th entry (folder rows show their
+  direct subfolder count when > 0; file rows and childless folders stay
+  blank). A scan_folder_rows_pub wrapper was added for the env-gated crash
+  repro test (TAGRENAME_SCAN_TEST=<root> cargo test scan_repro_sub).
+- Verified headlessly: the Search Subfolders flow over the real library
+  loads 1,062 folder rows and runs clean. 67 tests pass; binary
+  reinstalled, tarball repackaged, Windows sources synced.

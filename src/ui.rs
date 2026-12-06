@@ -431,6 +431,15 @@ fn read_rows_parallel(
     slots
 }
 
+/// The checkbox flow's scan, exposed for the env-gated crash repro test.
+pub fn scan_folder_rows_pub(
+    path: &Path,
+    include_subfolders: bool,
+    tx: &std::sync::mpsc::Sender<LoadEvent>,
+) -> Vec<crate::data::MusicFile> {
+    scan_folder_rows(path, include_subfolders, tx)
+}
+
 fn scan_folder_rows(
     path: &Path,
     include_subfolders: bool,
@@ -1102,6 +1111,12 @@ impl App {
     /// folder, so the file list looks exactly as it does when the folder was
     /// opened directly, then highlights the file that was clicked.
     pub fn open_launch_paths(&mut self, paths: &[PathBuf]) {
+        // Debug/power-user preset: TAGRENAME_SEARCH_SUBFOLDERS=1 enables the
+        // checkbox before the launch folder loads, reproducing the
+        // search-subfolders flow from the first frames.
+        if std::env::var_os("TAGRENAME_SEARCH_SUBFOLDERS").is_some_and(|v| v == "1") {
+            self.search_subfolders = true;
+        }
         let Some(first) = paths.first() else { return };
         if first.is_dir() {
             self.load_folder(first);
