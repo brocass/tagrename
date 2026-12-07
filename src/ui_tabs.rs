@@ -369,9 +369,24 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App, target_h: Option<f32>) {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                         ui.set_min_width(inner);
                         // The title and the picture's dimensions share one
-                        // line, saving a row of padding under the box.
+                        // line; the title truncates when the panel is
+                        // narrow so the two never collide.
                         ui.horizontal(|ui| {
-                            ui.add(
+                            let info_w = if info.is_empty() {
+                                0.0
+                            } else {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        info.clone(),
+                                        egui::FontId::proportional(12.0),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                            };
+                            let title_w = (inner - info_w - 16.0).max(48.0);
+                            ui.add_sized(
+                                [title_w, 18.0],
                                 egui::Label::new(
                                     RichText::new(if which == 0 {
                                         "Folder cover art"
@@ -382,7 +397,7 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App, target_h: Option<f32>) {
                                     .size(13.5)
                                     .strong(),
                                 )
-                                .selectable(false),
+                                .wrap_mode(egui::TextWrapMode::Truncate),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !info.is_empty() {
@@ -594,6 +609,13 @@ fn data_remove_cover(path: &std::path::Path) -> Result<(), String> {
 const COVERS_COLUMN_WIDTH: f32 = 396.0;
 
 /// Draw the whole tools bar (tabs on the left, covers on the right).
+/// The tools bar's height in points, measured from the Multi File Tag
+/// Editor tab (the tallest): Title/Artist/Album/Year/Genre/Comment and
+/// Case rows plus the tag actions row. Seeding the latch with this keeps
+/// the bar fixed from the first frame; visiting a taller tab latches the
+/// exact measured value for the session.
+pub const DEFAULT_BAR_H: f32 = 305.0;
+
 pub fn tools_bar(ui: &mut Ui, app: &mut App) {
     ui.horizontal_top(|ui| {
         let avail = ui.available_width();
@@ -635,15 +657,22 @@ pub fn tools_bar(ui: &mut Ui, app: &mut App) {
             ui.min_rect()
         });
         ui.add_space(6.0);
+        // The bar never shrinks when a shorter tab is shown: the cover
+        // panels keep the tallest tab's height (the Multi File Tag
+        // Editor's), so switching tabs does not shift the main view.
+        app.bar_h = app
+            .bar_h
+            .max(tabs.response.rect.height())
+            .max(DEFAULT_BAR_H);
         ui.vertical(|ui| {
             // Claim the covers column and BOUND it: without the max, a
             // wide button could grow the column past the window's right
             // edge (the file cover art box being half off the screen).
             ui.set_min_width(covers_width);
             ui.set_max_width(covers_width);
-            // The cover panels take the tag actions column's height, so
-            // both columns end on one line and the main view shifts up.
-            cover_panels(ui, app, Some(tabs.response.rect.height()));
+            // The cover panels take the latched bar height, so both
+            // columns end on one line at every tab.
+            cover_panels(ui, app, Some(app.bar_h));
         });
     });
 }

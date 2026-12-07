@@ -728,6 +728,11 @@ pub struct App {
     /// A folder expansion running in the background, if any.
     pub expanding: Option<Expanding>,
 
+    /// The tools bar's fixed height: the tallest tab column seen (the
+    /// Multi File Tag Editor), so switching tabs never shrinks the bar
+    /// or shifts the main view.
+    pub bar_h: f32,
+
     /// Every scanned folder's direct child rows, keyed by folder path:
     /// instant expansion and post-save folder re-aggregation.
     pub children_cache: HashMap<PathBuf, Vec<MusicFile>>,
@@ -887,6 +892,7 @@ impl App {
             loading: None,
             saving: None,
             expanding: None,
+            bar_h: crate::ui_tabs::DEFAULT_BAR_H,
             children_cache: HashMap::new(),
             textures: HashMap::new(),
             shot: None,
