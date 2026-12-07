@@ -841,3 +841,37 @@
   by the release compile).
 - 75 tests pass (new: only music-holding folders are listed); tarball
   repackaged, Windows sources synced; binary installed on app close.
+
+## Round: saves could write to (and display under) the wrong release (2026-12-07)
+
+- Reported: after writing tags, tracks showed under another artist
+  (Riohv's files under the Quiroga node), an album's tracks sometimes
+  doubled (10 shown as 20), and a later save overwrote the earlier
+  release's tags. Disk verified: the files were in their right folders;
+  the row list was lying.
+- Root cause class: saves were tied to ROW INDICES captured when the
+  editor opened. The row list rebuilds while an editor sits open
+  (folders expanded/collapsed, a previous save's events still applying),
+  and a stale index then points at another row: the write goes to that
+  row's file (the overwrite), and the re-read row values get written
+  into the cache under the wrong album (the display corruption).
+- Fixes:
+  - The tag editor now captures the edited files by PATH at open
+    (TagEditor.paths); save_current emits them; apply_result resolves
+    each path to its current row and builds the write from that row's
+    fields. A vanished file is skipped, never substituted.
+  - SaveEvent::Reloaded drops its index: the re-read row is matched by
+    path in the visible list (and in the scan's cache), so no stale
+    index can put values on the wrong album.
+  - Renames (files and folders) now remap every path-keyed cache (scan
+    children rows and keys, expansion rows, the left tree's memo), so
+    re-aggregations cannot resurrect old names.
+  - Self-healing: the rebuild dedupes rows by path, and when a save
+    batch finishes, the row list is checked for duplicates and repaired
+    from the cache (view-aware) if any appeared.
+- Tests (77 total): a full flow - scan, expand, save, collapse,
+  re-expand, save another artist - asserts unique rows, correct
+  placement, and that each write landed on the right file; and the
+  exact reported scenario: editor open, list shifts, save follows the
+  edited file and does not leak the tag to the shifted-in row.
+- Binary installed, tarball repackaged, Windows sources synced.

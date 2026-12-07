@@ -15,6 +15,11 @@ pub struct EditorResult {
     pub index: usize,
     pub multi: bool,
     pub indices: Vec<usize>,
+    /// The exact files the editor opened on, by path: the row list can
+    /// rebuild while the editor sits open (expanding folders, a previous
+    /// save still streaming in), and indices would then point at other
+    /// rows - writes must follow the files, not list slots.
+    pub paths: Vec<std::path::PathBuf>,
     pub values: Vec<(Field, String)>,
     /// A compilation-flag change (None = unchanged): the flag is a
     /// boolean, not a string, so it travels separately.
@@ -30,6 +35,10 @@ pub struct TagEditor {
     /// fields apply to all of them.
     pub multi: bool,
     pub indices: Vec<usize>,
+    /// The same rows by path, captured when the editor opened. Saves
+    /// follow these, not the indices, so a list rebuild while the
+    /// editor is open cannot send a write to the wrong file.
+    pub paths: Vec<std::path::PathBuf>,
     pub values: crate::data::TagFields,
     /// The fields the file had when the editor opened. Without the
     /// original's per-field tick boxes, Save writes exactly the fields
@@ -105,6 +114,10 @@ impl TagEditor {
             app.focused.into_iter().collect()
         };
         let multi = indices.len() > 1;
+        let paths: Vec<std::path::PathBuf> = indices
+            .iter()
+            .filter_map(|i| app.files.get(*i).map(|f| f.path.clone()))
+            .collect();
         let values = app
             .focused
             .map(|i| app.files[i].fields.clone())
@@ -116,6 +129,7 @@ impl TagEditor {
         TagEditor {
             multi,
             indices,
+            paths,
             original: values.clone(),
             values,
             tab: 0,
@@ -139,6 +153,11 @@ impl TagEditor {
         let mut ed = Self::open(app);
         ed.multi = false;
         ed.indices = app.focused.into_iter().collect();
+        ed.paths = ed
+            .indices
+            .iter()
+            .filter_map(|i| app.files.get(*i).map(|f| f.path.clone()))
+            .collect();
         ed
     }
 
@@ -1196,7 +1215,7 @@ fn art_panel(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, art_w: f32) {
     });
 }
 
-fn save_current(app: &mut App, ed: &mut TagEditor) {
+pub fn save_current(app: &mut App, ed: &mut TagEditor) {
     // Without the original's per-field tick boxes, Save writes exactly
     // the fields whose value differs from the file's own values.
     // In multi-file mode only the ticked fields (and the ticked Art) are
@@ -1248,6 +1267,7 @@ fn save_current(app: &mut App, ed: &mut TagEditor) {
         index: app.focused.unwrap_or(0),
         multi: ed.multi,
         indices: ed.indices.clone(),
+        paths: ed.paths.clone(),
         values,
         compilation,
         cover_set,
@@ -1267,6 +1287,7 @@ fn move_focus(app: &mut App, ed: &mut TagEditor, step: i32) {
     app.focused = Some(new_focus);
     app.ensure_cover(new_focus);
     ed.indices = vec![new_focus];
+    ed.paths = vec![app.files[new_focus].path.clone()];
     ed.multi = false;
     ed.values = app.files[new_focus].fields.clone();
     ed.original = app.files[new_focus].fields.clone();
@@ -1276,17 +1297,29 @@ fn move_focus(app: &mut App, ed: &mut TagEditor, step: i32) {
 }
 
 pub fn apply_result(app: &mut App, result: EditorResult) {
-    let indices = if result.multi {
-        result.indices.clone()
+    // The save targets are the files the editor opened on, by path: the
+    // row list may have rebuilt while the editor was open (folders
+    // expanded and collapsed, another save still streaming in), and
+    // indices from that moment can point at different rows now.
+    let paths = if !result.paths.is_empty() {
+        result.paths.clone()
     } else {
-        vec![result.index]
+        let indices = if result.multi {
+            result.indices.clone()
+        } else {
+            vec![result.index]
+        };
+        indices
+            .iter()
+            .filter_map(|i| app.files.get(*i).map(|f| f.path.clone()))
+            .collect()
     };
     let mut jobs: Vec<SaveJob> = Vec::new();
-    for i in &indices {
-        if *i >= app.files.len() {
+    for path in &paths {
+        let Some(i) = app.files.iter().position(|f| &f.path == path) else {
             continue;
-        }
-        let f = app.files[*i].clone();
+        };
+        let f = app.files[i].clone();
         let mut new_fields = f.fields.clone();
         for (field, value) in &result.values {
             new_fields.set(*field, value);
@@ -1310,7 +1343,7 @@ pub fn apply_result(app: &mut App, result: EditorResult) {
         }
         if !ops.is_empty() {
             jobs.push(SaveJob {
-                index: *i,
+                index: i,
                 path: f.path.clone(),
                 keep_cover: f.cover.is_some(),
                 ops,

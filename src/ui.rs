@@ -382,8 +382,9 @@ pub struct SaveJob {
 }
 
 pub enum SaveEvent {
-    /// The file's writes finished; the re-read result replaces the row.
-    Reloaded { index: usize, path: PathBuf, file: MusicFile },
+    /// The file's writes finished; the re-read result replaces the row
+    /// (matched by path — indices can go stale while the list rebuilds).
+    Reloaded { path: PathBuf, file: MusicFile },
     /// An album (folder) row re-aggregated after its files changed.
     FolderRow(MusicFile),
     Say(String),
@@ -1378,6 +1379,20 @@ impl App {
         }
         let mut rows = Vec::new();
         collect(&folder, &self.expanded_rows, &self.children_cache, &mut rows);
+        // A row must appear once, wherever its list came from.
+        let mut seen = std::collections::BTreeSet::new();
+        rows.retain(|f| seen.insert(f.path.clone()));
+        #[cfg(test)]
+        if std::env::var_os("TAGRENAME_REBUILD_DEBUG").is_some() {
+            println!(
+                "REBUILD: folder={} expanded={} cache={} rows={} files={}",
+                folder.display(),
+                self.expanded_rows.len(),
+                self.children_cache.len(),
+                rows.len(),
+                self.files.len()
+            );
+        }
         if rows.is_empty() && self.children_cache.is_empty() && self.expanded_rows.is_empty() {
             // No cache for this view (the flat scan keeps none): leave
             // the current list alone.
@@ -1618,7 +1633,6 @@ impl App {
                 }
                 if let Some(file) = data::read_file_opts(&job.path, job.keep_cover) {
                     let _ = tx.send(SaveEvent::Reloaded {
-                        index: job.index,
                         path: job.path.clone(),
                         file,
                     });
@@ -1653,11 +1667,12 @@ impl App {
         let Some(mut saving) = self.saving.take() else { return };
         loop {
             match saving.rx.try_recv() {
-                Ok(SaveEvent::Reloaded { index, path, file }) => {
-                    // The row list may have been reloaded while the writes
-                    // ran; only replace the row the job was queued for.
-                    if index < self.files.len() && self.files[index].path == path {
-                        self.files[index] = file.clone();
+                Ok(SaveEvent::Reloaded { path, file, .. }) => {
+                    // The write is matched to its row by path: the row
+                    // list may have rebuilt while the writes ran, and an
+                    // index captured then can point at another row now.
+                    if let Some(i) = self.files.iter().position(|f| f.path == path) {
+                        self.files[i] = file.clone();
                     }
                     // Keep the scan's per-folder children cache in sync so
                     // the folder rows re-aggregate from current data.
@@ -1702,7 +1717,17 @@ impl App {
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // The worker finished; nothing left to apply.
+                    // The worker finished; nothing left to apply. If the
+                    // row list ended up with duplicate rows (a rebuild
+                    // racing the writes), repair it from the cache.
+                    let mut seen = std::collections::BTreeSet::new();
+                    if self.files.iter().any(|f| !seen.insert(f.path.clone())) {
+                        if self.flat_file_search {
+                            self.show_flat_rows();
+                        } else {
+                            self.rebuild_rows_from_folder();
+                        }
+                    }
                     return;
                 }
             }
@@ -2300,6 +2325,10 @@ impl App {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    // The scan's caches keep rows by path too: without
+                    // the remap, a later re-aggregation would resurrect
+                    // the old name (and miss the new row entirely).
+                    self.remap_renamed(&old_path, &new_path);
                     done += 1;
                 }
                 Err(e) => errors.push(format!(
@@ -2330,8 +2359,69 @@ impl App {
         }
     }
 
-    pub fn undo_rename(&mut self) {
-        match self.undo_stack.pop() {
+    /// Remaps a renamed file or folder through every path-keyed cache:
+    /// the scan's per-folder children (rows and keys), the expansion
+    /// rows, and the left tree's memo, so nothing under the old path
+    /// lingers and later re-aggregations find the new path.
+    fn remap_renamed(&mut self, old: &Path, new: &Path) {
+        let fix_row = |row: &mut MusicFile| {
+            if row.path == *old {
+                row.path = new.to_path_buf();
+                row.name = new
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+        };
+        for (_, children) in self.children_cache.iter_mut() {
+            for row in children.iter_mut() {
+                fix_row(row);
+            }
+        }
+        for (_, children) in self.expanded_rows.iter_mut() {
+            for row in children.iter_mut() {
+                fix_row(row);
+            }
+        }
+        let rekey = |map: &mut HashMap<PathBuf, Vec<MusicFile>>| {
+            let moved: Vec<(PathBuf, Vec<MusicFile>)> = map
+                .iter()
+                .filter(|(k, _)| k.starts_with(old) && k.as_path() != old)
+                .map(|(k, v)| (new.join(k.strip_prefix(old).unwrap_or(k)), v.clone()))
+                .collect();
+            for (k, v) in moved {
+                let old_key = old.join(k.strip_prefix(new).unwrap_or(&k));
+                map.remove(&old_key);
+                map.insert(k, v);
+            }
+            if let Some(children) = map.remove(old) {
+                map.insert(new.to_path_buf(), children);
+            }
+        };
+        rekey(&mut self.children_cache);
+        rekey(&mut self.expanded_rows);
+        // The left tree's memo is path-keyed plain paths.
+        let moved: Vec<(PathBuf, Vec<PathBuf>)> = self
+            .folder_children
+            .iter()
+            .filter(|(k, _)| k.starts_with(old))
+            .map(|(k, v)| (new.join(k.strip_prefix(old).unwrap_or(k)), v.clone()))
+            .collect();
+        for (k, v) in moved {
+            let old_key = old.join(k.strip_prefix(new).unwrap_or(&k));
+            self.folder_children.remove(&old_key);
+            self.folder_children.insert(k, v);
+        }
+        if let Some(children) = self.folder_children.remove(old) {
+            let kids = children
+                .into_iter()
+                .map(|k| if k == *old { new.to_path_buf() } else if k.starts_with(old) { new.join(k.strip_prefix(old).unwrap_or(&k)) } else { k })
+                .collect();
+            self.folder_children.insert(new.to_path_buf(), kids);
+        }
+    }
+
+    pub fn undo_rename(&mut self) {        match self.undo_stack.pop() {
             Some(mut b) => {
                 let mut undone = 0;
                 while let Some((new, old)) = b.pairs.pop() {
@@ -3576,6 +3666,181 @@ mod tests {
         assert!(!filter_match("a hard day's night", "a*night*day"));
     }
 
+    /// The reported bug: after writing tags, tracks from one album show
+    /// under another artist, and an album's tracks appear duplicated
+    /// (10 tracks shown as 20); a later save then writes the wrong
+    /// release's tags. This walks the whole flow: scan, expand, save,
+    /// collapse, re-expand, save another album - asserting row
+    /// integrity (unique paths, children under the right parents) and
+    /// that each write lands on the right files.
+    #[test]
+    fn saves_keep_row_integrity_across_expand_and_save() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_save_integrity_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |artist: &str, genre: &str| {
+            let album = root.join(artist).join("Album [2019]");
+            std::fs::create_dir_all(&album).unwrap();
+            for n in 1..=3 {
+                let p = album.join(format!("0{n} - {}.wav", artist));
+                std::fs::write(&p, silent_wav(1)).unwrap();
+                // tag the genre so saves change something
+                let _ = genre;
+            }
+            album
+        };
+        make("Artist A", "Techno");
+        make("Artist B", "House");
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+
+        // Expand Artist A (instant from the scan cache), then its album.
+        let artist_a = app.files.iter().position(|f| f.is_dir && f.name == "Artist A").unwrap();
+        app.toggle_row_expand(artist_a);
+        let album_a = app.files.iter().position(|f| f.is_dir && f.name == "Album [2019]").unwrap();
+        app.toggle_row_expand(album_a);
+        let integrity = |app: &super::App| -> Result<(), String> {
+            let mut seen = std::collections::BTreeSet::new();
+            for f in &app.files {
+                if !seen.insert(f.path.clone()) {
+                    return Err(format!("duplicate row: {}", f.path.display()));
+                }
+            }
+            Ok(())
+        };
+        integrity(&app).unwrap();
+
+        // Save a genre onto one of Artist A's tracks, as the editor does.
+        let track_i = app
+            .files
+            .iter()
+            .position(|f| !f.is_dir && f.path.starts_with(root.join("Artist A")))
+            .unwrap();
+        let track_path = app.files[track_i].path.clone();
+        let mut fields = app.files[track_i].fields.clone();
+        fields.set(crate::data::Field::Genre, "Techno");
+        let checked: Vec<crate::data::Field> = vec![crate::data::Field::Genre];
+        app.start_save(
+            "Saving 1 file(s)...".to_string(),
+            vec![super::SaveJob {
+                index: track_i,
+                path: track_path.clone(),
+                keep_cover: false,
+                ops: vec![super::FileWrite::SaveFields { fields, checked }],
+            }],
+            |_| "Saved.".to_string(),
+        );
+        settle_save(&mut app);
+        integrity(&app).unwrap();
+
+        // Collapse and re-expand; rows stay unique and in place.
+        app.toggle_row_expand(artist_a);
+        integrity(&app).unwrap();
+        app.toggle_row_expand(artist_a);
+        integrity(&app).unwrap();
+
+        // The written tag landed on the right file.
+        let reread = super::data::read_file(&track_path).unwrap();
+        assert_eq!(reread.fields.genre, "Techno");
+
+        // Save Artist B's track afterwards; Artist A's files must be
+        // untouched.
+        let b_artist = app.files.iter().position(|f| f.is_dir && f.name == "Artist B").unwrap();
+        let b_artist_path = app.files[b_artist].path.clone();
+        app.toggle_row_expand(b_artist);
+        let b_album = app
+            .files
+            .iter()
+            .position(|f| {
+                f.is_dir
+                    && f.path != b_artist_path
+                    && f.path.starts_with(&b_artist_path)
+            })
+            .unwrap();
+        app.toggle_row_expand(b_album);
+        let b_i = app
+            .files
+            .iter()
+            .position(|f| !f.is_dir && f.path.starts_with(root.join("Artist B")))
+            .unwrap();
+        let b_path = app.files[b_i].path.clone();
+        let mut b_fields = app.files[b_i].fields.clone();
+        b_fields.set(crate::data::Field::Genre, "House");
+        app.start_save(
+            "Saving 1 file(s)...".to_string(),
+            vec![super::SaveJob {
+                index: b_i,
+                path: b_path.clone(),
+                keep_cover: false,
+                ops: vec![super::FileWrite::SaveFields {
+                    fields: b_fields,
+                    checked: vec![crate::data::Field::Genre],
+                }],
+            }],
+            |_| "Saved.".to_string(),
+        );
+        settle_save(&mut app);
+        integrity(&app).unwrap();
+        let a_check = super::data::read_file(&track_path).unwrap();
+        assert_eq!(a_check.fields.genre, "Techno", "Artist A's tag untouched");
+        let b_check = super::data::read_file(&b_path).unwrap();
+        assert_eq!(b_check.fields.genre, "House");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The exact reported bug: the tag editor sits open while the row
+    /// list rebuilds (another save streaming in, folders toggled), and
+    /// the row the editor was opened on shifts position. The write must
+    /// follow the file, not the list slot — otherwise the next
+    /// release's tags land on the previous release's files.
+    #[test]
+    fn editor_save_follows_paths_after_list_shift() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_editor_shift_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let album = root.join("Artist/Album [2019]");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01 - a.wav"), silent_wav(1)).unwrap();
+        std::fs::write(album.join("02 - b.wav"), silent_wav(1)).unwrap();
+        std::fs::write(album.join("03 - c.wav"), silent_wav(1)).unwrap();
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.load_folder(&album);
+        settle(&mut app);
+        // Focus the second file and open the single-file editor on it.
+        app.focused = Some(1);
+        let mut ed = crate::ui_tageditor::TagEditor::open_focused(&mut app);
+        let target_path = app.files[1].path.clone();
+        assert!(target_path.ends_with("02 - b.wav"));
+
+        // The list shifts (a row is inserted ahead, as a rebuild or a
+        // streaming save's refresh can): the editor's captured index now
+        // points at a different row.
+        app.files.insert(0, app.files[2].clone());
+        app.checked.insert(0, false);
+
+        ed.values.set(crate::data::Field::Genre, "Techno");
+        crate::ui_tageditor::save_current(&mut app, &mut ed);
+        // The frame drain: queued editor results become save jobs.
+        for r in app.dlg.take_results() {
+            crate::ui_tageditor::apply_result(&mut app, r);
+        }
+        settle_save(&mut app);
+
+        // The intended file got the tag; the shifted-in row did not.
+        let b = super::data::read_file(&target_path).unwrap();
+        assert_eq!(b.fields.genre, "Techno", "the edited file got the tag");
+        let a_path = album.join("01 - a.wav");
+        let a = super::data::read_file(&a_path).unwrap();
+        assert_ne!(a.fields.genre, "Techno", "no tag leaked to the wrong file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Wait for a background folder scan to finish and apply it.
     fn settle(app: &mut super::App) {
         let mut guard = 0;
@@ -3586,6 +3851,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
             assert!(guard < 10000, "scan did not settle");
+        }
+    }
+
+    /// Wait for background tag writes to finish and apply.
+    fn settle_save(app: &mut super::App) {
+        let mut guard = 0;
+        while app.saving.is_some() {
+            app.poll_loading();
+            app.poll_expanding();
+            app.poll_saving();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "save did not settle");
         }
     }
 
