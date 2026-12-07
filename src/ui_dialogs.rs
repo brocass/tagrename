@@ -356,6 +356,10 @@ pub struct Dialogs {
     pub native_theme: bool,
     pub confirm_remove: Option<Vec<usize>>,
     pub confirm_delete: Option<Vec<usize>>,
+    /// The second delete confirmation: folders in the selection that
+    /// contain music files, with their counts, plus the original
+    /// selection. Set when the first Yes finds music inside.
+    pub confirm_delete_music: Option<(Vec<usize>, Vec<(std::path::PathBuf, usize)>)>,
     /// The Advanced… swap dialog and the Copy Text from One Tag Field to
     /// Another dialog (both pick any two fields).
     pub swap_advanced: bool,
@@ -408,6 +412,7 @@ impl Default for Dialogs {
             native_theme: false,
             confirm_remove: None,
             confirm_delete: None,
+            confirm_delete_music: None,
             swap_advanced: false,
             copy_field_open: false,
             swap_from: 0,
@@ -1780,7 +1785,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
         }
     }
 
-    // --- Delete confirmation ---
+// --- Delete confirmation ---
     if let Some(indices) = app.dlg.confirm_delete.clone() {
         let mut open = true;
         egui::Window::new("Delete Files")
@@ -1802,14 +1807,69 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                             app.dlg.confirm_delete = None;
                         }
                         if primary_button(ui, "Yes").clicked() {
-                            app.delete_files(&indices);
-                            app.dlg.confirm_delete = None;
+                            // A folder holding music gets one more
+                            // confirmation; folders with only artwork
+                            // and .nfo leftovers delete right away.
+                            let counts = music_counts(&indices, app);
+                            if counts.is_empty() {
+                                app.delete_files(&indices);
+                                app.dlg.confirm_delete = None;
+                            } else {
+                                app.dlg.confirm_delete_music = Some((indices, counts));
+                                app.dlg.confirm_delete = None;
+                            }
                         }
                     });
                 });
             });
         if !open {
             app.dlg.confirm_delete = None;
+        }
+    }
+
+    // --- Second delete confirmation: the selection contains music ---
+    if let Some((indices, counts)) = app.dlg.confirm_delete_music.clone() {
+        let total: usize = counts.iter().map(|(_, n)| n).sum();
+        let mut open = true;
+        egui::Window::new("Delete Music Files")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The selected folders contain {total} music file{}:",
+                    if total == 1 { "" } else { "s" }
+                ));
+                ui.indent("del_music_list", |ui| {
+                    for (p, n) in counts.iter().take(6) {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        ui.label(format!("{name} — {n} file{}", if *n == 1 { "" } else { "s" }));
+                    }
+                    if counts.len() > 6 {
+                        ui.label(format!("… and {} more folders", counts.len() - 6));
+                    }
+                });
+                ui.label("Deleting them also deletes the music inside.");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("No").clicked() {
+                            app.dlg.confirm_delete_music = None;
+                        }
+                        if primary_button(ui, "Yes, delete them too").clicked() {
+                            app.delete_files(&indices);
+                            app.dlg.confirm_delete_music = None;
+                        }
+                    });
+                });
+            });
+        if !open {
+            app.dlg.confirm_delete_music = None;
         }
     }
 
@@ -2713,9 +2773,61 @@ fn mask_editor(ui: &mut Ui, app: &mut App, kind: MaskKind) -> Option<bool> {
     result
 }
 
-#[cfg(test)]
+/// Music files inside the selected rows' folders, per folder: the
+/// second delete confirmation lists these. Only folders with music are
+/// listed; folders holding just artwork and .nfo leftovers need no
+/// extra prompt.
+fn music_counts(indices: &[usize], app: &App) -> Vec<(std::path::PathBuf, usize)> {
+    let mut out = Vec::new();
+    for i in indices {
+        let Some(f) = app.files.get(*i) else { continue };
+        if !f.is_dir {
+            continue;
+        }
+        let n = walkdir::WalkDir::new(&f.path)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file() && crate::data::is_audio_file(e.path()))
+            .count();
+        if n > 0 {
+            out.push((f.path.clone(), n));
+        }
+    }
+    out
+}
+
+
 mod tests {
     use super::*;
+
+    /// The second delete confirmation lists only the selected folders
+    /// that actually contain music files.
+    #[test]
+    fn music_counts_lists_only_folders_holding_music() {
+        let _roots = crate::ui::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_music_counts_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let with_music = root.join("Artist With Music");
+        let nfo_only = root.join("Human League");
+        std::fs::create_dir_all(&with_music).unwrap();
+        std::fs::create_dir_all(&nfo_only).unwrap();
+        std::fs::write(with_music.join("01 - song.wav"), b"RIFF").unwrap();
+        std::fs::write(nfo_only.join("artist.nfo"), b"nfo").unwrap();
+        std::fs::write(nfo_only.join("folder.jpg"), b"jpg").unwrap();
+
+        let mut app = crate::ui::App::new();
+        app.roots.clear();
+        // Two folder rows, as the tree lists them.
+        app.files = vec![
+            crate::data::read_folder_row(&with_music).unwrap(),
+            crate::data::read_folder_row(&nfo_only).unwrap(),
+        ];
+        let counts = music_counts(&[0, 1], &app);
+        assert_eq!(counts.len(), 1, "only the folder with music is listed");
+        assert_eq!(counts[0].1, 1);
+        assert!(counts[0].0.ends_with("Artist With Music"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn hsv_round_trips_hex_colours() {

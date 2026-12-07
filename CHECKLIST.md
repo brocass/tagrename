@@ -825,3 +825,19 @@
 - 74 tests pass (new: deleting a folder row removes its contents);
   tarball repackaged, Windows sources synced; binary installed on app
   close.
+
+## Round: extra delete confirmation for folders containing music (2026-12-07)
+
+- Requested: the recursive folder delete deserved a second prompt when
+  music is actually inside.
+- Flow: the first Yes scans the selected folders for music files. A
+  folder holding only artwork/.nfo leftovers (the Human League case)
+  deletes straight away; if the selection contains music, a second
+  window lists each folder with its file count ("Human League — 0" is
+  skipped; only music-holding folders appear) and asks "Yes, delete
+  them too" / "No".
+- music_counts helper at module level (a stray #[cfg(test)] from the
+  move briefly made it test-only and broke the release build; caught
+  by the release compile).
+- 75 tests pass (new: only music-holding folders are listed); tarball
+  repackaged, Windows sources synced; binary installed on app close.
