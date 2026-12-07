@@ -807,3 +807,21 @@
 - 73 tests pass (two new: instant flat/tree swap without a scan; a
   running scan stopped by unticking); binary installed, tarball
   repackaged, Windows sources synced.
+
+## Round: folder deletion like a file manager (2026-12-07)
+
+- Reported: unable to delete folders, e.g. /mnt/pool/Music/Music/Human
+  League, with "folder not empty or file locked", while the file
+  manager deletes it fine. The folder was empty of music but held
+  Lidarr/Aurral metadata leftovers (artist.nfo, folder.jpg,
+  clearlogo.png) — the empty-folder-only check refused it.
+- Folder rows now delete recursively (remove_dir_all), like a file
+  manager: music files, artwork and .nfo leftovers all go. The delete
+  confirmation dialog states this explicitly and is the guard.
+- After deletion, every folder row above the deleted one re-aggregates
+  (track counts, subfolder counts, common values) through the scan's
+  cache, and all cache entries beneath a deleted folder are purged.
+- Failure wording updated (permission / file in use).
+- 74 tests pass (new: deleting a folder row removes its contents);
+  tarball repackaged, Windows sources synced; binary installed on app
+  close.

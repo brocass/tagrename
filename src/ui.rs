@@ -2976,14 +2976,10 @@ impl App {
                 // behaviour); files delete outright. Anything that cannot
                 // be deleted stays in the list and is reported.
                 let removed = if f.is_dir {
-                    let empty = std::fs::read_dir(&f.path)
-                        .map(|mut rd| rd.next().is_none())
-                        .unwrap_or(false);
-                    if empty {
-                        std::fs::remove_dir(&f.path).is_ok()
-                    } else {
-                        false
-                    }
+                    // Like a file manager: a folder row is deleted with
+                    // everything inside it (music files, artwork, .nfo
+                    // leftovers). The confirmation dialog is the guard.
+                    std::fs::remove_dir_all(&f.path).is_ok()
                 } else {
                     std::fs::remove_file(&f.path).is_ok()
                 };
@@ -3001,10 +2997,14 @@ impl App {
             }
         }
         // Drop the deleted rows from the scan's caches so a rebuild or
-        // re-aggregation does not resurrect them.
+        // re-aggregation does not resurrect them, including everything
+        // beneath a deleted folder.
+        let mut affected_parents: Vec<PathBuf> = Vec::new();
         for p in &deleted_paths {
             self.children_cache.remove(p);
             self.expanded_rows.remove(p);
+            self.children_cache.retain(|k, _| !k.starts_with(p));
+            self.expanded_rows.retain(|k, _| !k.starts_with(p));
             if let Some(parent) = p.parent().map(|p| p.to_path_buf()) {
                 if let Some(children) = self.children_cache.get_mut(&parent) {
                     children.retain(|c| c.path != *p);
@@ -3012,7 +3012,17 @@ impl App {
                 if let Some(children) = self.expanded_rows.get_mut(&parent) {
                     children.retain(|c| c.path != *p);
                 }
+                if self.children_cache.contains_key(&parent)
+                    && !affected_parents.contains(&parent)
+                {
+                    affected_parents.push(parent);
+                }
             }
+        }
+        // The folders above the deletion re-aggregate (track counts,
+        // subfolder counts, common values), up to the loaded folder.
+        for parent in affected_parents {
+            self.recompute_folder_row(&parent);
         }
         self.files = keep;
         self.checked = keep_checked;
@@ -3023,7 +3033,7 @@ impl App {
         } else {
             let first = skipped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
             self.say(format!(
-                "Deleted {done} file(s); could not delete {} more (folder not empty or file locked): {first}",
+                "Deleted {done} file(s); could not delete {} more (no permission or file in use): {first}",
                 skipped.len()
             ));
         }
@@ -3663,6 +3673,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    /// A folder row deletes with everything inside it (music files,
+    /// artwork, .nfo leftovers), like a file manager.
+    #[test]
+    fn deleting_a_folder_removes_its_contents() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_delete_folder_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let artist = root.join("Human League");
+        let album = artist.join("Album [1981]");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01 - song.wav"), silent_wav(1)).unwrap();
+        std::fs::write(artist.join("artist.nfo"), b"nfo").unwrap();
+        std::fs::write(artist.join("folder.jpg"), b"jpg").unwrap();
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        let artist_i = app
+            .files
+            .iter()
+            .position(|f| f.is_dir && f.name == "Human League")
+            .expect("artist row listed");
+        app.delete_files(&[artist_i]);
+        assert!(
+            !artist.exists(),
+            "the artist folder and its contents are gone from disk"
+        );
+        assert!(
+            !app.files.iter().any(|f| f.name == "Human League"),
+            "the row is gone from the list"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A minimal silent mono 16-bit 44.1 kHz WAV (RIFF), which lofty can
     /// read like any real music file.
