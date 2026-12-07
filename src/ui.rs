@@ -316,10 +316,19 @@ pub const MIN_COL_W: f32 = 30.0;
 /// Events from a background folder scan.
 pub enum LoadEvent {
     /// Files read so far, and the total that was found (0 until known).
-    Progress { done: usize, total: usize },
+    /// `stuck` names the file the scan is waiting on when nothing has
+    /// progressed for a while (a disk wedged on a read).
+    Progress {
+        done: usize,
+        total: usize,
+        stuck: Option<String>,
+    },
     Done {
         rows: Vec<MusicFile>,
         children: HashMap<PathBuf, Vec<MusicFile>>,
+        /// Files whose read never returned (disk wedged); the scan
+        /// finished without them.
+        unreadable: Vec<PathBuf>,
     },
 }
 
@@ -339,6 +348,9 @@ pub struct Loading {
     pub sub: bool,
     pub seen: usize,
     pub total: usize,
+    /// The file the scan is currently waiting on when progress has
+    /// stalled (a disk wedged on a read).
+    pub stuck: Option<String>,
     rx: std::sync::mpsc::Receiver<LoadEvent>,
 }
 
@@ -397,50 +409,108 @@ const SCAN_PROGRESS_EVERY: usize = 25;
 /// passes per file; one thread over a FUSE pool mount is so slow that a
 /// large flat scan looks frozen — parallel workers plus progress keep it
 /// moving visibly.
+///
+/// The workers pull from a shared queue rather than fixed slices, and
+/// they are deliberately not joined at the end: one file can wedge a
+/// worker forever (a FUSE request that the pool mount never answers —
+/// a failing disk keeps retrying the same sector), and that must not
+/// stop the other files from scanning. If nothing progresses for a
+/// while, the in-flight files are reported as unreadable and the scan
+/// finishes without them.
 fn read_rows_parallel(
-    mut slots: Vec<Option<MusicFile>>,
+    slots: Vec<Option<MusicFile>>,
     paths: Vec<(usize, PathBuf)>,
     total: usize,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> Vec<Option<MusicFile>> {
-    let mut slots = slots;
+) -> (Vec<Option<MusicFile>>, Vec<PathBuf>) {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, 8);
     if paths.is_empty() {
-        return slots;
+        return (slots, Vec::new());
     }
+    let slots = std::sync::Arc::new(std::sync::Mutex::new(slots));
+    let paths = std::sync::Arc::new(paths);
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let chunk = paths.len().div_ceil(workers);
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for (t, slice) in paths.chunks(chunk).enumerate() {
-            let done = done.clone();
-            let tx = tx.clone();
-            handles.push((t, s.spawn(move || {
-                let mut rows: Vec<Option<MusicFile>> = Vec::with_capacity(slice.len());
-                for (i, path) in slice {
-                    rows.push(data::read_file_opts(path, false));
-                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n % SCAN_PROGRESS_EVERY == 0 || n == total {
-                        let _ = tx.send(LoadEvent::Progress { done: n, total });
-                    }
-                }
-                rows
-            })));
+    let in_flight: std::sync::Arc<std::sync::Mutex<HashMap<usize, PathBuf>>> = Default::default();
+    let last_progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_millis()));
+    for _ in 0..workers {
+        let slots = slots.clone();
+        let paths = paths.clone();
+        let next = next.clone();
+        let done = done.clone();
+        let in_flight = in_flight.clone();
+        let last_progress = last_progress.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i >= paths.len() {
+                return;
+            }
+            let (slot, path) = paths[i].clone();
+            in_flight.lock().unwrap().insert(i, path.clone());
+            let row = data::read_file_opts(&path, false);
+            if let Some(s) = slots.lock().unwrap().get_mut(slot) {
+                *s = row;
+            }
+            in_flight.lock().unwrap().remove(&i);
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            last_progress.store(now_millis(), std::sync::atomic::Ordering::SeqCst);
+            if n % SCAN_PROGRESS_EVERY == 0 || n == total {
+                // A failed send means the scan was replaced or
+                // cancelled; this worker just finishes its queue.
+                let _ = tx.send(LoadEvent::Progress { done: n, total, stuck: None });
+            }
+        });
+    }
+    // Wait for every file to be read; a stall longer than the warning
+    // threshold is surfaced in the progress line, and after the give-up
+    // threshold the wedged reads are abandoned (their worker threads
+    // stay blocked on the disk and are simply left to it).
+    let warn_after = std::time::Duration::from_secs(20);
+    let give_up_after = std::time::Duration::from_secs(90);
+    let started = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if done.load(std::sync::atomic::Ordering::SeqCst) >= total {
+            break;
         }
-        for (t, handle) in handles {
-            let rows = handle.join().unwrap_or_default();
-            for (k, row) in rows.into_iter().enumerate() {
-                let slot = t * chunk + k;
-                if slot < slots.len() {
-                    slots[slot] = row;
-                }
+        let stalled = std::time::Duration::from_millis(
+            now_millis().saturating_sub(last_progress.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        if stalled >= give_up_after {
+            break;
+        }
+        if started.elapsed() > warn_after && stalled > warn_after {
+            // A quiet probe also notices a cancelled scan: a failed
+            // send means the receiver is gone.
+            let stuck = in_flight
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            let d = done.load(std::sync::atomic::Ordering::SeqCst);
+            if tx
+                .send(LoadEvent::Progress { done: d, total, stuck })
+                .is_err()
+            {
+                return (Vec::new(), Vec::new());
             }
         }
-    });
-    slots
+    }
+    let unreadable: Vec<PathBuf> = in_flight.lock().unwrap().values().cloned().collect();
+    let rows = slots.lock().unwrap().clone();
+    (rows, unreadable)
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// The checkbox flow's scan, exposed for the env-gated crash repro test.
@@ -448,8 +518,13 @@ pub fn scan_folder_rows_pub(
     path: &Path,
     include_subfolders: bool,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> (Vec<crate::data::MusicFile>, HashMap<PathBuf, Vec<crate::data::MusicFile>>) {
-    scan_folder_rows(path, include_subfolders, tx)
+) -> (
+    Vec<crate::data::MusicFile>,
+    HashMap<PathBuf, Vec<crate::data::MusicFile>>,
+    Vec<std::path::PathBuf>,
+) {
+    let (rows, children, unreadable) = scan_folder_rows(path, include_subfolders, tx);
+    (rows, children, unreadable)
 }
 
 /// The Search Subfolders scan: reads every audio file below `path` once
@@ -461,7 +536,11 @@ fn scan_folder_rows(
     path: &Path,
     include_subfolders: bool,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> (Vec<MusicFile>, HashMap<PathBuf, Vec<MusicFile>>) {
+) -> (
+    Vec<MusicFile>,
+    HashMap<PathBuf, Vec<MusicFile>>,
+    Vec<PathBuf>,
+) {
     // 1) Walk the tree: every audio file, every folder below `path`.
     let mut all_files: Vec<PathBuf> = Vec::new();
     let mut folders: Vec<PathBuf> = vec![path.to_path_buf()];
@@ -497,7 +576,7 @@ fn scan_folder_rows(
     let total = all_files.len();
     let slots = vec![None; total];
     let jobs: Vec<(usize, PathBuf)> = (0..total).zip(all_files.iter().cloned()).collect();
-    let rows = read_rows_parallel(slots, jobs, total, tx);
+    let (rows, unreadable) = read_rows_parallel(slots, jobs, total, tx);
 
     // 3) Group the file rows by their parent folder.
     let mut by_folder: HashMap<PathBuf, Vec<MusicFile>> = HashMap::new();
@@ -553,7 +632,7 @@ fn scan_folder_rows(
         children.insert(folder, kids);
     }
     let top = children.get(path).cloned().unwrap_or_default();
-    (top, children)
+    (top, children, unreadable)
 }
 
 /// Flat File Search: every music file below `path`, in one list, with no
@@ -562,7 +641,7 @@ fn scan_folder_rows(
 fn scan_flat_rows(
     path: &Path,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> Vec<MusicFile> {
+) -> (Vec<MusicFile>, Vec<PathBuf>) {
     // First a plain metadata walk (fast, no tag reads), then the tag
     // reads in parallel, keeping the walk order.
     let mut slots: Vec<Option<MusicFile>> = Vec::new();
@@ -584,8 +663,8 @@ fn scan_flat_rows(
         slots.push(None);
     }
     let total = file_jobs.len();
-    let rows = read_rows_parallel(slots, file_jobs, total, tx);
-    rows.into_iter().flatten().collect()
+    let (rows, unreadable) = read_rows_parallel(slots, file_jobs, total, tx);
+    (rows.into_iter().flatten().collect(), unreadable)
 }
 
 /// One level of rows below a folder, in display order: folder rows plus
@@ -1373,12 +1452,13 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let scan_path = path.to_path_buf();
         std::thread::spawn(move || {
-            let (rows, children) = if include_subfolders && flat {
-                (scan_flat_rows(&scan_path, &tx), HashMap::new())
+            let (rows, children, unreadable) = if include_subfolders && flat {
+                let (rows, unreadable) = scan_flat_rows(&scan_path, &tx);
+                (rows, HashMap::new(), unreadable)
             } else {
                 scan_folder_rows(&scan_path, include_subfolders, &tx)
             };
-            let _ = tx.send(LoadEvent::Done { rows, children });
+            let _ = tx.send(LoadEvent::Done { rows, children, unreadable });
         });
         self.files.clear();
         self.checked.clear();
@@ -1390,7 +1470,7 @@ impl App {
         self.address = path.display().to_string();
         self.undo_stack.clear();
         self.expanded_rows.clear();
-        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, total: 0, rx });
+        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, total: 0, stuck: None, rx });
         self.say(format!("Reading {}...", path.display()));
     }
 
@@ -1399,12 +1479,13 @@ impl App {
         let Some(mut loading) = self.loading.take() else { return };
         loop {
             match loading.rx.try_recv() {
-                Ok(LoadEvent::Progress { done, total }) => {
+                Ok(LoadEvent::Progress { done, total, stuck }) => {
                     loading.seen = done;
                     loading.total = total;
+                    loading.stuck = stuck;
                 }
-                Ok(LoadEvent::Done { rows, children }) => {
-                    self.finish_load(loading.folder.clone(), loading.sub, rows, children);
+                Ok(LoadEvent::Done { rows, children, unreadable }) => {
+                    self.finish_load(loading.folder.clone(), loading.sub, rows, children, unreadable);
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1560,6 +1641,7 @@ impl App {
         sub: bool,
         mut files: Vec<MusicFile>,
         children: HashMap<PathBuf, Vec<MusicFile>>,
+        unreadable: Vec<PathBuf>,
     ) {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         // The per-folder child rows power instant expansion and the
@@ -1569,6 +1651,19 @@ impl App {
         self.checked = vec![false; self.files.len()];
         self.focused = if self.files.is_empty() { None } else { Some(0) };
         self.selection_anchor = self.focused;
+        if !unreadable.is_empty() {
+            let names: Vec<String> = unreadable
+                .iter()
+                .take(3)
+                .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                .collect();
+            self.warn(format!(
+                "{} file(s) could not be read (the disk stopped responding) and were skipped: {}{}. The disk may be failing — check its SMART health.",
+                unreadable.len(),
+                names.join(", "),
+                if unreadable.len() > 3 { " …" } else { "" }
+            ));
+        }
         // A file picked in Explorer/the file manager is selected after its
         // folder has loaded, without hiding the other files in that folder.
         let picked = std::mem::take(&mut self.pending_select);

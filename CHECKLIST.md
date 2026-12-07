@@ -755,3 +755,32 @@
   same count. No bug.
 - 71 tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: scan no longer freezes on a wedged file; drive issue diagnosed (2026-12-07)
+
+- Reported: the subfolder scan sticks at 20450/20901 again, currently
+  stuck; scanning the Metro Area folder directly is quick.
+- Caught it live: a scan thread sat in FUSE request_wait_answer on one
+  open fd — /mnt/pool/.../Phaeleh/Afterglo 0.01 [2010]/13 - Phaeleh -
+  Fuzzbox.mp3 (a 107 MB mix, the largest file in the library, so the
+  most read requests of any single file). mergerfs's FUSE queue had
+  waiting=0 and two mergerfs threads were in D state; /sys/block/sdc
+  (disk1, the 18TB drive) showed 1 I/O in flight churning 4.25 s of
+  io_ticks per 5 s wall for 30+ minutes — the drive is stuck in an
+  endless internal read-retry loop on a region of that file while all
+  other reads pass. Nothing on Linux times such a request out.
+  Metadata and repeated whole-file reads (even cache-evicted, direct)
+  succeed afterwards, so the file and the pool are fine on retry; the
+  drive is the suspect. SMART check recommended:
+  sudo smartctl -a /dev/sdc
+- App fix: read_rows_parallel reworked. Workers pull from a shared
+  queue (an atomic index) into shared slots and are detached, not
+  joined; a wedged worker now blocks only its own file. A waiter
+  detects stalls: after 20 s the progress line names the file
+  ("disk not responding: <name>"), after 90 s the wedged reads are
+  abandoned, the scan finishes, and finish_load warns with the file
+  names and a SMART suggestion. Done and Progress events carry the
+  unreadable/stuck info.
+- Tests pass; release built; tarball repackaged; Windows sources
+  synced. The old background installer installs the new binary when
+  the running app closes.

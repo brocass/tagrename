@@ -716,6 +716,14 @@ fn status_bar(app: &mut App, root: &mut Ui) {
                                 .color(c_accent())
                                 .size(13.5),
                         );
+                        if let Some(stuck) = &loading.stuck {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("disk not responding: {stuck}"))
+                                    .color(c_accent())
+                                    .size(13.5),
+                            );
+                        }
                         ui.separator();
                     }
                     ui.label(
