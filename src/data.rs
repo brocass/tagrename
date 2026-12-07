@@ -2825,3 +2825,56 @@ mod folder_aggregate_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod expand_repro {
+    use super::*;
+
+    // TAGRENAME_EXPAND_TEST=<library root> cargo test expand_repro -- --nocapture
+    // Runs the checkbox-flow load, then expands and re-expands the folder
+    // with the most subfolders, catching panics with a backtrace.
+    #[test]
+    fn expand_repro() {
+        let Some(root) = std::env::var_os("TAGRENAME_EXPAND_TEST") else { return };
+        let root = PathBuf::from(root);
+        let result = std::panic::catch_unwind(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rows = crate::ui::scan_folder_rows_pub(&root, true, &tx);
+            println!("rows: {}", rows.0.len());
+            rows
+        });
+        let rows = match result {
+            Ok(r) => r,
+            Err(e) => { println!("SCAN PANIC: {:?}", e); return; }
+        };
+        // the folder with the most subfolders
+        let biggest = rows.0.iter().filter(|r| r.is_dir).max_by_key(|r| r.subfolder_count);
+        let Some(biggest) = biggest else { println!("no folder rows"); return; };
+        println!("expanding {:?} ({} subfolders)", biggest.name, biggest.subfolder_count);
+        let result = std::panic::catch_unwind(|| {
+            let children = crate::ui::read_child_rows_pub(&biggest.path);
+            println!("child rows: {}", children.len());
+            let folder_row = crate::data::aggregate_folder_row(&biggest.path, &children);
+            println!("aggregate ok: {:?}", folder_row.as_ref().map(|r| &r.fields.genre));
+        });
+        if let Err(e) = result {
+            println!("EXPAND PANIC: {:?}", e);
+            return;
+        }
+        // Exercise collapse/re-expand cycles like double-clicking folders.
+        for cycle in 0..3 {
+            let action = if cycle % 2 == 0 { "collapse" } else { "expand" };
+            println!("cycle {}: {}", cycle, action);
+            let result = std::panic::catch_unwind(|| {
+                let children = crate::ui::read_child_rows_pub(&biggest.path);
+                let folder_row = crate::data::aggregate_folder_row(&biggest.path, &children);
+                println!("  cycle ok: {} child rows, genre={:?}", children.len(), folder_row.as_ref().map(|r| &r.fields.genre));
+            });
+            if let Err(e) = result {
+                println!("CYCLE PANIC: {:?}", e);
+                return;
+            }
+        }
+        println!("cycles complete without panic");
+    }
+}

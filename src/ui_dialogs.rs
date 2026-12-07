@@ -1790,9 +1790,14 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             .default_width(420.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                let any_dir = indices
+                    .iter()
+                    .any(|i| app.files.get(*i).map(|f| f.is_dir).unwrap_or(false));
+                let noun = if any_dir { "item" } else { "file" };
                 ui.label(format!(
-                    "Permanently delete {} selected file{}? This cannot be undone.",
+                    "Permanently delete {} selected {}{}? This cannot be undone. Empty folders are removed; folders still holding files are kept.",
                     indices.len(),
+                    noun,
                     if indices.len() == 1 { "" } else { "s" }
                 ));
                 ui.separator();

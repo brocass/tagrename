@@ -293,8 +293,10 @@ pub fn folder_example(app: &App, mask_text: &str) -> String {
 /// fixed squares: they do not stretch down with the tabs column, and they
 /// are a little larger than the panel's inner width. Both panels are
 /// hard-bounded to half the covers column each, so no button row or label
-/// can ever push a cover box past the right edge of the window.
-pub fn cover_panels(ui: &mut Ui, app: &mut App) {
+/// can ever push a cover box past the right edge of the window. Their
+/// height matches the tag actions column, so the bar's bottom edge is one
+/// straight line and the main view keeps the slack.
+pub fn cover_panels(ui: &mut Ui, app: &mut App, target_h: Option<f32>) {
     let spacing = ui.spacing().item_spacing.x;
     let col = COVERS_COLUMN_WIDTH.min(ui.available_width());
     // panel_frame() takes 8 px of inner margin on each side plus a 1 px
@@ -304,13 +306,13 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
     let frame_pad = 18.0;
     let outer = ((col - spacing) / 2.0).floor().max(110.0);
     let inner = (outer - frame_pad).max(90.0);
-    // The picture fills the frame's content area: 25% larger than the
-    // previous 130 px square.
-    let img_side = inner;
-    ui.add_space(8.0);
+    // The body inside the frame: the tag actions column's height minus
+    // the frame's own margins, so both columns end on the same line.
+    let body_h = target_h.map(|h| (h - 18.0).max(150.0)).unwrap_or(inner + 140.0);
     // Side by side like the original's two ~160 px cover panels: a plain
     // top-down ui would stack them, doubling the tools bar's height.
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         for which in [0usize, 1usize] {
             ui.vertical(|ui| {
                 ui.set_min_width(outer);
@@ -318,24 +320,6 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
                 panel_frame(c_panel_bright()).show(ui, |ui| {
                     ui.set_min_width(inner);
                     ui.set_max_width(inner);
-                    // One fixed height for both boxes, whether or not they
-                    // hold a picture, so their titles sit on the same line.
-                    let body = ui.allocate_exact_size(egui::vec2(inner, img_side + 140.0), egui::Sense::hover()).0;
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                    ui.set_min_width(inner);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if which == 0 {
-                                "Folder cover art"
-                            } else {
-                                "File cover art"
-                            })
-                            .color(c_text_dim())
-                            .size(13.5)
-                            .strong(),
-                        )
-                        .selectable(false),
-                    );
                     // The picture is decoded once and kept as a texture; the
                     // file is only read again when its texture is not there.
                     let (key, bytes, kind): (String, Option<std::sync::Arc<Vec<u8>>>, String) = if which == 0 {
@@ -381,152 +365,183 @@ pub fn cover_panels(ui: &mut Ui, app: &mut App) {
                         }
                         None => kind.clone(),
                     };
-                    let img_rect = egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        egui::vec2(img_side, img_side),
-                    );
-                    ui.painter().rect_filled(img_rect, egui::CornerRadius::same(6), c_panel());
-                    ui.painter().rect_stroke(img_rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, c_separator()), egui::StrokeKind::Middle);
-                    if let Some(tex) = &tex {
-                        ui.put(
-                            img_rect,
-                            egui::Image::from_texture(tex).fit_to_exact_size(img_rect.size()),
-                        );
-                    } else if bytes.is_none() {
-                        ui.painter().text(
-                            img_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &info,
-                            egui::FontId::proportional(13.5),
-                            c_text_dim(),
-                        );
-                    }
-                    ui.allocate_rect(img_rect, egui::Sense::hover());
-                    if !info.is_empty() {
-                        ui.label(RichText::new(&info).color(c_text_dim()).size(13.0));
-                    }
-                    let btn_w = inner.max(120.0);
-                    ui.vertical(|ui| {
-                        if ui
-                            .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Add / Replace...").size(COVER_BUTTON_PT)))
-                            .clicked()
-                        {
-                            if which == 0 {
-                                app.dlg.cover_pick_target = crate::ui_dialogs::CoverPickTarget::FolderCover;
-                            } else {
-                                app.dlg.cover_pick_target = crate::ui_dialogs::CoverPickTarget::FileCover;
-                            }
-                            app.dlg.pick_cover = true;
-                            app.dlg.choose = Some(crate::ui_dialogs::ChooseState {
-                                purpose: crate::ui_dialogs::ChoosePurpose::PickCover,
-                                dir: crate::ui_dialogs::default_start_dir(app),
-                                selected: None,
-                                name: String::new(),
-                                cancelled: false,
-                                path_edit: String::new(),
+                    let body = ui.allocate_exact_size(egui::vec2(inner, body_h), egui::Sense::hover()).0;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                        ui.set_min_width(inner);
+                        // The title and the picture's dimensions share one
+                        // line, saving a row of padding under the box.
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if which == 0 {
+                                        "Folder cover art"
+                                    } else {
+                                        "File cover art"
+                                    })
+                                    .color(c_text_dim())
+                                    .size(13.5)
+                                    .strong(),
+                                )
+                                .selectable(false),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !info.is_empty() {
+                                    ui.label(RichText::new(&info).color(c_text_dim()).size(12.0));
+                                }
                             });
+                        });
+                        // The art fills the space between the title row and
+                        // the button block, never wider than the panel, and
+                        // sits centred when the panel is shorter than wide.
+                        let btn_block = 24.0 * 3.0 + 4.0 * 2.0 + 4.0;
+                        let img_space = (ui.available_height() - btn_block).max(96.0);
+                        let img_side = img_space.min(inner);
+                        let (slot, _) = ui
+                            .allocate_exact_size(egui::vec2(inner, img_side), egui::Sense::hover());
+                        let img_rect = egui::Rect::from_center_size(
+                            slot.center(),
+                            egui::vec2(img_side, img_side),
+                        );
+                        ui.painter().rect_filled(img_rect, egui::CornerRadius::same(6), c_panel());
+                        ui.painter().rect_stroke(img_rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, c_separator()), egui::StrokeKind::Middle);
+                        if let Some(tex) = &tex {
+                            ui.put(
+                                img_rect,
+                                egui::Image::from_texture(tex).fit_to_exact_size(img_rect.size()),
+                            );
+                        } else if bytes.is_none() {
+                            ui.painter().text(
+                                img_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &info,
+                                egui::FontId::proportional(13.5),
+                                c_text_dim(),
+                            );
                         }
-                        if which == 0 {
+                        // The buttons pin to the panel's bottom edge, so the
+                        // art and the tag actions panel end on one line.
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                            let btn_w = inner.max(120.0);
                             if ui
-                                .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Copy from File Art").size(COVER_BUTTON_PT)))
+                                .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Remove").size(COVER_BUTTON_PT)))
                                 .clicked()
                             {
-                                if let Some(i) = app.focused {
-                                    app.ensure_cover(i);
-                                    if let Some((mime, bytes)) = app.files.get(i).and_then(|f| f.cover.clone()) {
-                                        if let Some(folder) = folder_cover_dir(app) {
-                                            let ext = if mime.eq_ignore_ascii_case("PNG")
-                                                || matches!(image::guess_format(bytes.as_ref()), Ok(image::ImageFormat::Png))
-                                            {
-                                                "png"
-                                            } else {
-                                                "jpg"
-                                            };
-                                            // Replace any existing folder/cover image files.
-                                            if let Ok(rd) = std::fs::read_dir(&folder) {
-                                                for e in rd.flatten() {
-                                                    let name = e.file_name().to_string_lossy().to_lowercase();
-                                                    if matches!(
-                                                        name.as_str(),
-                                                        "folder.jpg" | "folder.jpeg" | "folder.png"
-                                                            | "cover.jpg" | "cover.jpeg" | "cover.png"
-                                                    ) {
-                                                        let _ = std::fs::remove_file(e.path());
-                                                    }
-                                                }
-                                            }
-                                            let target = folder.join(format!("folder.{ext}"));
-                                            match std::fs::write(&target, bytes.as_slice()) {
-                                                Ok(()) => app.say(format!("Saved {}", target.file_name().unwrap_or_default().to_string_lossy())),
-                                                Err(e) => app.warn(format!("Can't save folder cover art: {e}")),
+                                if which == 0 {
+                                    if let Some(folder) = folder_cover_dir(app) {
+                                        let mut removed = false;
+                                        for _ in 0..8 {
+                                            let Some(p) = find_folder_cover(&folder) else { break };
+                                            if std::fs::remove_file(&p).is_ok() {
+                                                removed = true;
                                             }
                                         }
-                                    } else {
-                                        app.warn("The selected file has no cover art.");
+                                        if removed {
+                                            app.say("Removed folder cover art.");
+                                        } else {
+                                            app.warn("There is no folder cover art to remove.");
+                                        }
                                     }
-                                } else {
-                                    app.warn("No file selected.");
+                                } else if let Some(i) = app.focused {
+                                    let path = app.files[i].path.clone();
+                                    match data_remove_cover(&path) {
+                                        Ok(()) => {
+                                            app.files[i].cover = None;
+                                            app.files[i].has_cover = false;
+                                            app.say("Removed cover art from the tag.");
+                                        }
+                                        Err(e) => app.warn(e),
+                                    }
                                 }
                             }
-                        } else if ui
-                            .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Save to File...").size(COVER_BUTTON_PT)))
-                            .clicked()
-                        {
-                            let bytes: Option<Vec<u8>> = app
-                                .focused
-                                .and_then(|i| app.files.get(i))
-                                .and_then(|f| f.cover.as_ref())
-                                .map(|(_, b)| b.as_ref().clone());
-                            if let Some(bytes) = bytes {
-                                let ext = match image::guess_format(&bytes) {
-                                    Ok(image::ImageFormat::Png) => "png",
-                                    _ => "jpg",
-                                };
-                                app.dlg.save_cover_bytes = Some(bytes);
+                            if which == 0 {
+                                if ui
+                                    .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Copy from File Art").size(COVER_BUTTON_PT)))
+                                    .clicked()
+                                {
+                                    if let Some(i) = app.focused {
+                                        app.ensure_cover(i);
+                                        if let Some((mime, bytes)) = app.files.get(i).and_then(|f| f.cover.clone()) {
+                                            if let Some(folder) = folder_cover_dir(app) {
+                                                let ext = if mime.eq_ignore_ascii_case("PNG")
+                                                    || matches!(image::guess_format(bytes.as_ref()), Ok(image::ImageFormat::Png))
+                                                {
+                                                    "png"
+                                                } else {
+                                                    "jpg"
+                                                };
+                                                // Replace any existing folder/cover image files.
+                                                if let Ok(rd) = std::fs::read_dir(&folder) {
+                                                    for e in rd.flatten() {
+                                                        let name = e.file_name().to_string_lossy().to_lowercase();
+                                                        if matches!(
+                                                            name.as_str(),
+                                                            "folder.jpg" | "folder.jpeg" | "folder.png"
+                                                                | "cover.jpg" | "cover.jpeg" | "cover.png"
+                                                        ) {
+                                                            let _ = std::fs::remove_file(e.path());
+                                                        }
+                                                    }
+                                                }
+                                                let target = folder.join(format!("folder.{ext}"));
+                                                match std::fs::write(&target, bytes.as_slice()) {
+                                                    Ok(()) => app.say(format!("Saved {}", target.file_name().unwrap_or_default().to_string_lossy())),
+                                                    Err(e) => app.warn(format!("Can't save folder cover art: {e}")),
+                                                }
+                                            }
+                                        } else {
+                                            app.warn("The selected file has no cover art.");
+                                        }
+                                    } else {
+                                        app.warn("No file selected.");
+                                    }
+                                }
+                            } else if ui
+                                .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Save to File...").size(COVER_BUTTON_PT)))
+                                .clicked()
+                            {
+                                let bytes: Option<Vec<u8>> = app
+                                    .focused
+                                    .and_then(|i| app.files.get(i))
+                                    .and_then(|f| f.cover.as_ref())
+                                    .map(|(_, b)| b.as_ref().clone());
+                                if let Some(bytes) = bytes {
+                                    let ext = match image::guess_format(&bytes) {
+                                        Ok(image::ImageFormat::Png) => "png",
+                                        _ => "jpg",
+                                    };
+                                    app.dlg.save_cover_bytes = Some(bytes);
+                                    app.dlg.choose = Some(crate::ui_dialogs::ChooseState {
+                                        purpose: crate::ui_dialogs::ChoosePurpose::SaveCover,
+                                        dir: crate::ui_dialogs::default_start_dir(app),
+                                        selected: None,
+                                        name: format!("folder.{ext}"),
+                                        cancelled: false,
+                                        path_edit: String::new(),
+                                    });
+                                } else {
+                                    app.warn("There is no album art to save yet.");
+                                }
+                            }
+                            if ui
+                                .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Add / Replace...").size(COVER_BUTTON_PT)))
+                                .clicked()
+                            {
+                                if which == 0 {
+                                    app.dlg.cover_pick_target = crate::ui_dialogs::CoverPickTarget::FolderCover;
+                                } else {
+                                    app.dlg.cover_pick_target = crate::ui_dialogs::CoverPickTarget::FileCover;
+                                }
+                                app.dlg.pick_cover = true;
                                 app.dlg.choose = Some(crate::ui_dialogs::ChooseState {
-                                    purpose: crate::ui_dialogs::ChoosePurpose::SaveCover,
+                                    purpose: crate::ui_dialogs::ChoosePurpose::PickCover,
                                     dir: crate::ui_dialogs::default_start_dir(app),
                                     selected: None,
-                                    name: format!("folder.{ext}"),
+                                    name: String::new(),
                                     cancelled: false,
                                     path_edit: String::new(),
                                 });
-                            } else {
-                                app.warn("There is no album art to save yet.");
                             }
-                        }
-                        if ui
-                            .add_sized([btn_w, 24.0], egui::Button::new(RichText::new("Remove").size(COVER_BUTTON_PT)))
-                            .clicked()
-                        {
-                            if which == 0 {
-                                if let Some(folder) = folder_cover_dir(app) {
-                                    let mut removed = false;
-                                    for _ in 0..8 {
-                                        let Some(p) = find_folder_cover(&folder) else { break };
-                                        if std::fs::remove_file(&p).is_ok() {
-                                            removed = true;
-                                        }
-                                    }
-                                    if removed {
-                                        app.say("Removed folder cover art.");
-                                    } else {
-                                        app.warn("There is no folder cover art to remove.");
-                                    }
-                                }
-                            } else if let Some(i) = app.focused {
-                                let path = app.files[i].path.clone();
-                                match data_remove_cover(&path) {
-                                    Ok(()) => {
-                                        app.files[i].cover = None;
-                                        app.files[i].has_cover = false;
-                                        app.say("Removed cover art from the tag.");
-                                    }
-                                    Err(e) => app.warn(e),
-                                }
-                            }
-                        }
-                    });
+                        });
                     });
                 });
             });
@@ -587,7 +602,7 @@ pub fn tools_bar(ui: &mut Ui, app: &mut App) {
         // keeps room and the covers can never be pushed off the window.
         let covers_width = COVERS_COLUMN_WIDTH;
         let tabs_width = (avail - covers_width - 18.0).max(360.0);
-        ui.vertical(|ui| {
+        let tabs = ui.vertical(|ui| {
             ui.set_max_width(tabs_width);
             ui.set_min_width(tabs_width);
             ui.horizontal(|ui| {
@@ -626,7 +641,9 @@ pub fn tools_bar(ui: &mut Ui, app: &mut App) {
             // edge (the file cover art box being half off the screen).
             ui.set_min_width(covers_width);
             ui.set_max_width(covers_width);
-            cover_panels(ui, app);
+            // The cover panels take the tag actions column's height, so
+            // both columns end on one line and the main view shifts up.
+            cover_panels(ui, app, Some(tabs.response.rect.height()));
         });
     });
 }

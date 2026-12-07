@@ -721,3 +721,37 @@
 - 70 tests pass (the env-gated TAGRENAME_SCAN_DEBUG print added for scan
   debugging); binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: crash logging, empty-folder delete, fresh folder rows, cover panel alignment, columns menu (2026-12-07)
+
+- Crashes on open/close of folders left no trace: no panic text in the
+  journal, no coredumps, no OOM kills. Added crash capture: main()
+  installs a panic hook writing the message, location, thread and
+  backtrace to ~/.local/share/tagrename/crash.log (RUST_BACKTRACE
+  enabled at startup), and the new ~/.local/bin/tagrename-run wrapper
+  (the .desktop Exec) logs any non-zero exit status to the same file, so
+  a native crash also leaves evidence. The data-path expand/collapse
+  repro against the real library passed without panic.
+- Deleting an empty folder did nothing: delete_files only removed files.
+  Folder rows now delete when the directory is empty (the original's
+  behaviour); anything not empty or locked stays and is reported. The
+  confirmation dialog words items accordingly, and deleted rows are
+  purged from the scan's caches.
+- Folder rows could revert after a tag save: rebuild_rows_from_folder
+  read the load-time root_children snapshot, so a collapse re-showed
+  pre-save values. The scan's per-folder children cache (kept current by
+  the save refresh) is now the single source of truth for rebuilds;
+  root_children removed.
+- Cover panels: heights now match the tag actions column, title and
+  picture dimensions share one line, buttons pin to the panel bottom,
+  and the leading padding is gone - both boxes and the tag actions end
+  on one straight line and the main view shifts up. The art sits
+  centred, never wider than the panel.
+- The Options > Columns menu lists columns alphabetically; the
+  persisted layout order is untouched.
+- Scan pause at the same count explained: the walk order is
+  deterministic and a few slow-to-read MP3s (Metro Area's "Miura" reads
+  in ~2.3 s) sit at the same position, so the same worker stalls at the
+  same count. No bug.
+- 71 tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

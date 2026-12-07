@@ -384,7 +384,11 @@ fn menu_bar(app: &mut App, root: &mut Ui, ctx: &Context) {
                     });
                     ui.menu_button("Columns", |ui| {
                         let shown = app.columns.iter().filter(|c| c.visible).count();
-                        for k in 0..app.columns.len() {
+                        // The menu lists the columns alphabetically; the
+                        // persisted layout order (app.columns) is untouched.
+                        let mut order: Vec<usize> = (0..app.columns.len()).collect();
+                        order.sort_by_key(|&k| COLS[app.columns[k].id].0.to_lowercase());
+                        for k in order {
                             let c = app.columns[k];
                             let mark = if c.visible { "✓ " } else { "   " };
                             let title = COLS[c.id].0;

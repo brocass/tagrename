@@ -34,6 +34,63 @@ pub struct ShotState {
 /// (screenshot mode only) stops waiting when this is true.
 pub static SHOT_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The crash log: panics append the message, location, thread and
+/// backtrace here so a UI crash leaves evidence even when the window
+/// closes before anything reaches the journal.
+fn crash_log_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").unwrap_or_default().into_string().unwrap_or_default();
+            std::path::PathBuf::from(home).join(".local/share")
+        })
+        .join("tagrename/crash.log")
+}
+
+fn install_crash_logger() {
+    // Backtraces are read at panic time, so enable them up front when
+    // the caller has not chosen a level.
+    if std::env::var_os("RUST_BACKTRACE").is_none() {
+        std::env::set_var("RUST_BACKTRACE", "1");
+    }
+    std::panic::set_hook(Box::new(|info| {
+        let stamp = {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{now}")
+        };
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>").to_string();
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let text = format!(
+            "==== panic at unix {stamp} ====\nthread: {thread_name}\nlocation: {location}\nmessage: {payload}\nbacktrace:\n{bt}\n\n"
+        );
+        let path = crash_log_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(text.as_bytes());
+        }
+        // Keep the default behaviour's message on stderr too.
+        eprintln!("panic: {payload} ({location}, thread {thread_name})");
+    }));
+}
+
 /// Where the screenshot-mode diagnostic log goes: always inside the
 /// project's app/shots/ folder, resolved from the executable's own
 /// location so it does not depend on the caller's working directory.
@@ -104,6 +161,7 @@ fn init_shot_log() {
 }
 
 fn main() -> eframe::Result<()> {
+    install_crash_logger();
     // Parse --screenshot <file.png> (also `--screenshot=<file.png>`, and a
     // bare `--screenshot` that saves to screenshot.png, so any caller's
     // argument style works).

@@ -553,12 +553,6 @@ fn scan_folder_rows(
         children.insert(folder, kids);
     }
     let top = children.get(path).cloned().unwrap_or_default();
-    #[cfg(test)]
-    if std::env::var_os("TAGRENAME_SCAN_DEBUG").is_some() {
-        for f in &top {
-            println!("SCANROW: is_dir={} name={:?}", f.is_dir, f.name);
-        }
-    }
     (top, children)
 }
 
@@ -596,6 +590,12 @@ fn scan_flat_rows(
 
 /// One level of rows below a folder, in display order: folder rows plus
 /// audio files. Shared by row expansion, full expansion and row rebuild.
+/// The folder expansion's child-row read, exposed for the env-gated
+/// crash repro test.
+pub fn read_child_rows_pub(path: &Path) -> Vec<MusicFile> {
+    read_child_rows(path)
+}
+
 fn read_child_rows(path: &Path) -> Vec<MusicFile> {
     let mut rows = Vec::new();
     let Ok(rd) = std::fs::read_dir(path) else { return rows };
@@ -732,9 +732,6 @@ pub struct App {
     /// instant expansion and post-save folder re-aggregation.
     pub children_cache: HashMap<PathBuf, Vec<MusicFile>>,
 
-    /// The loaded folder's one-level rows (the tree's top entries), cached
-    /// so row rebuilds do not re-read the folder every time.
-    pub root_children: Vec<MusicFile>,
 
     // Texture cache for cover art
     pub textures: HashMap<String, (egui::TextureHandle, std::time::Instant)>,
@@ -891,7 +888,6 @@ impl App {
             saving: None,
             expanding: None,
             children_cache: HashMap::new(),
-            root_children: Vec::new(),
             textures: HashMap::new(),
             shot: None,
         }
@@ -1203,26 +1199,36 @@ impl App {
 
     fn rebuild_rows_from_folder(&mut self) {
         let Some(folder) = self.folder.clone() else { return };
-        // The loaded folder's one-level rows are cached; re-reading them
-        // on every expand/collapse re-walked the whole library.
-        let root_children = self.root_children.clone();
-        fn collect(path: &Path, expanded: &HashMap<PathBuf, Vec<MusicFile>>, out: &mut Vec<MusicFile>) {
-            let Some(children) = expanded.get(path) else { return; };
+        // The scan's per-folder cache is the single source of truth (saves
+        // keep it current through recompute_folder_row), so a collapse and
+        // re-expand cannot resurrect pre-save values: the top-level rows
+        // are its entry for the loaded folder, and the tree descends into
+        // the cache entries of expanded folders (falling back to rows
+        // read on demand for folders the scan did not reach).
+        fn collect(
+            path: &Path,
+            expanded: &HashMap<PathBuf, Vec<MusicFile>>,
+            cache: &HashMap<PathBuf, Vec<MusicFile>>,
+            out: &mut Vec<MusicFile>,
+        ) {
+            let Some(children) = cache.get(path).or_else(|| expanded.get(path)) else {
+                return;
+            };
             for c in children {
                 let p = c.path.clone();
                 let is_dir = c.is_dir;
                 out.push(c.clone());
-                if is_dir && expanded.contains_key(&p) { collect(&p, expanded, out); }
+                if is_dir && expanded.contains_key(&p) {
+                    collect(&p, expanded, cache, out);
+                }
             }
         }
         let mut rows = Vec::new();
-        for row in root_children {
-            let p = row.path.clone();
-            let is_dir = row.is_dir;
-            rows.push(row);
-            if is_dir && self_expanded(&self.expanded_rows, &p) {
-                collect(&p, &self.expanded_rows, &mut rows);
-            }
+        collect(&folder, &self.expanded_rows, &self.children_cache, &mut rows);
+        if rows.is_empty() && self.children_cache.is_empty() && self.expanded_rows.is_empty() {
+            // No cache for this view (the flat scan keeps none): leave
+            // the current list alone.
+            return;
         }
         let old_paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
         let checked_paths: Vec<PathBuf> = self.checked.iter().enumerate().filter(|(_,c)| **c).filter_map(|(i,_)| old_paths.get(i).cloned()).collect();
@@ -1231,7 +1237,6 @@ impl App {
         self.checked = self.files.iter().map(|f| checked_paths.contains(&f.path)).collect();
         self.focused = focused_path.and_then(|p| self.files.iter().position(|f| f.path == p)).or(if self.files.is_empty(){None}else{Some(0)});
         self.selection_anchor = self.focused;
-        fn self_expanded(map: &HashMap<PathBuf, Vec<MusicFile>>, p: &Path) -> bool { map.contains_key(p) }
     }
 
     /// Populate the main list's expansion cache for every folder below the
@@ -1518,31 +1523,14 @@ impl App {
                         .position(|f| f.is_dir && f.path == row.path)
                     {
                         self.files[i] = row.clone();
-                        // The parent (artist) row aggregates its albums;
-                        // refresh it too when it is expanded, so a save
-                        // under one album updates the artist-level values.
-                        if let Some(parent) = row.path.parent().map(|p| p.to_path_buf()) {
-                            if self.expanded_rows.contains_key(&parent) {
-                                let child_rows: Vec<MusicFile> = self
-                                    .files
-                                    .iter()
-                                    .filter(|f| {
-                                        f.path.parent().map(|p| p == parent).unwrap_or(false)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if let Some(prow) =
-                                    data::aggregate_folder_row(&parent, &child_rows)
-                                {
-                                    if let Some(pi) = self
-                                        .files
-                                        .iter()
-                                        .position(|f| f.is_dir && f.path == prow.path)
-                                    {
-                                        self.files[pi] = prow;
-                                    }
-                                }
-                            }
+                    }
+                    // Write the fresh folder row into the scan's cache and
+                    // re-aggregate the chain above it (the artist row, and
+                    // so on up to the loaded folder).
+                    self.cache_replace_folder(&row);
+                    if let Some(parent) = row.path.parent().map(|p| p.to_path_buf()) {
+                        if self.children_cache.contains_key(&parent) {
+                            self.recompute_folder_row(&parent);
                         }
                     }
                 }
@@ -1568,9 +1556,6 @@ impl App {
         children: HashMap<PathBuf, Vec<MusicFile>>,
     ) {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        // The loaded rows are the folder's one-level children; row
-        // rebuilds reuse this cache instead of re-reading the folder.
-        self.root_children = files.clone();
         // The per-folder child rows power instant expansion and the
         // post-save folder re-aggregation.
         self.children_cache = children;
@@ -2685,13 +2670,32 @@ impl App {
     /// Delete the checked files after confirmation.
     pub fn delete_files(&mut self, indices: &[usize]) {
         let mut done = 0;
+        let mut skipped: Vec<String> = Vec::new();
         let mut keep = Vec::new();
         let mut keep_checked = Vec::new();
+        let mut deleted_paths = Vec::new();
         for (i, f) in self.files.iter().enumerate() {
             if indices.contains(&i) {
-                if std::fs::remove_file(&f.path).is_ok() {
-                    done += 1;
+                // Folders delete only when they are empty (the original's
+                // behaviour); files delete outright. Anything that cannot
+                // be deleted stays in the list and is reported.
+                let removed = if f.is_dir {
+                    let empty = std::fs::read_dir(&f.path)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if empty {
+                        std::fs::remove_dir(&f.path).is_ok()
+                    } else {
+                        false
+                    }
                 } else {
+                    std::fs::remove_file(&f.path).is_ok()
+                };
+                if removed {
+                    done += 1;
+                    deleted_paths.push(f.path.clone());
+                } else {
+                    skipped.push(f.name.clone());
                     keep.push(f.clone());
                     keep_checked.push(self.checked[i]);
                 }
@@ -2700,11 +2704,33 @@ impl App {
                 keep_checked.push(self.checked[i]);
             }
         }
+        // Drop the deleted rows from the scan's caches so a rebuild or
+        // re-aggregation does not resurrect them.
+        for p in &deleted_paths {
+            self.children_cache.remove(p);
+            self.expanded_rows.remove(p);
+            if let Some(parent) = p.parent().map(|p| p.to_path_buf()) {
+                if let Some(children) = self.children_cache.get_mut(&parent) {
+                    children.retain(|c| c.path != *p);
+                }
+                if let Some(children) = self.expanded_rows.get_mut(&parent) {
+                    children.retain(|c| c.path != *p);
+                }
+            }
+        }
         self.files = keep;
         self.checked = keep_checked;
         self.focused = if self.files.is_empty() { None } else { Some(0) };
         self.selection_anchor = self.focused;
-        self.say(format!("Deleted {done} file(s)."));
+        if skipped.is_empty() {
+            self.say(format!("Deleted {done} file(s)."));
+        } else {
+            let first = skipped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            self.say(format!(
+                "Deleted {done} file(s); could not delete {} more (folder not empty or file locked): {first}",
+                skipped.len()
+            ));
+        }
     }
 
     /// Rename selected files using the rename mask. This is the F6 "Edit
@@ -3330,7 +3356,6 @@ mod tests {
         app.search_subfolders = true;
         app.load_folder(&root);
         settle(&mut app);
-        for f in &app.files { println!("ROW: is_dir={} name={:?} parent={:?}", f.is_dir, f.name, f.path.parent()); }
         assert_eq!(app.files.len(), 1);
         assert!(app.files[0].is_dir);
         assert_eq!(app.files[0].name, "Artist One");
