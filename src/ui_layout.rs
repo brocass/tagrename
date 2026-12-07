@@ -340,7 +340,7 @@ fn menu_bar(app: &mut App, root: &mut Ui, ctx: &Context) {
                             app.flat_file_search = false;
                         }
                         if let Some(folder) = app.folder.clone() {
-                            app.load_folder(&folder);
+                            app.apply_subfolders_toggle(&folder);
                         }
                     }
                     if ui.checkbox(&mut app.flat_file_search, "Flat File Search").changed() {
@@ -348,7 +348,7 @@ fn menu_bar(app: &mut App, root: &mut Ui, ctx: &Context) {
                             app.search_subfolders = true;
                         }
                         if let Some(folder) = app.folder.clone() {
-                            app.load_folder(&folder);
+                            app.apply_flat_toggle(&folder);
                         }
                     }
                     ui.separator();
@@ -603,7 +603,7 @@ fn toolbar(app: &mut App, root: &mut Ui, _ctx: &Context) {
                             app.flat_file_search = false;
                         }
                         if let Some(folder) = app.folder.clone() {
-                            app.load_folder(&folder);
+                            app.apply_subfolders_toggle(&folder);
                         }
                     }
                     if ui.checkbox(&mut app.flat_file_search, "Flat File Search").changed() {
@@ -611,7 +611,7 @@ fn toolbar(app: &mut App, root: &mut Ui, _ctx: &Context) {
                             app.search_subfolders = true;
                         }
                         if let Some(folder) = app.folder.clone() {
-                            app.load_folder(&folder);
+                            app.apply_flat_toggle(&folder);
                         }
                     }
                     ui.separator();

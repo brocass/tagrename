@@ -351,6 +351,8 @@ pub struct Loading {
     /// The file the scan is currently waiting on when progress has
     /// stalled (a disk wedged on a read).
     pub stuck: Option<String>,
+    /// Whether this scan is a Flat File scan (rows are plain files).
+    pub flat: bool,
     rx: std::sync::mpsc::Receiver<LoadEvent>,
 }
 
@@ -511,6 +513,63 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Builds the per-folder children cache from plain file rows (a Flat
+/// File scan's result): rows are grouped by their parent folder, folder
+/// rows are aggregated bottom-up, and every ancestor up to `folder`
+/// gets an entry. The result is the same arrangement the Search
+/// Subfolders scan produces, so both list views are two arrangements of
+/// one cache and switching between them needs no rescan. (Folders with
+/// no music anywhere beneath them cannot appear — a flat scan never
+/// visits them.)
+fn derive_tree_cache(
+    rows: &[MusicFile],
+    folder: &Path,
+) -> HashMap<PathBuf, Vec<MusicFile>> {
+    let mut by_folder: HashMap<PathBuf, Vec<MusicFile>> = HashMap::new();
+    let mut folders: std::collections::BTreeSet<PathBuf> = Default::default();
+    for f in rows {
+        let parent = f.path.parent().unwrap_or_else(|| folder).to_path_buf();
+        if !parent.starts_with(folder) {
+            continue;
+        }
+        by_folder.entry(parent.clone()).or_default().push(f.clone());
+        folders.insert(parent.clone());
+        // Every ancestor up to the loaded folder needs a folder row too.
+        let mut ancestor = parent;
+        while let Some(up) = ancestor.parent() {
+            if up == folder {
+                folders.insert(up.to_path_buf());
+                break;
+            }
+            if !up.starts_with(folder) {
+                break;
+            }
+            folders.insert(up.to_path_buf());
+            ancestor = up.to_path_buf();
+        }
+    }
+    // Bottom-up: deepest folders first, so a folder row aggregates its
+    // direct file rows plus its subfolders' finished folder rows.
+    let mut order: Vec<PathBuf> = folders.into_iter().collect();
+    order.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    let mut built: HashMap<PathBuf, MusicFile> = HashMap::new();
+    let mut cache: HashMap<PathBuf, Vec<MusicFile>> = HashMap::new();
+    for f in order {
+        let mut children = by_folder.remove(&f).unwrap_or_default();
+        for (sub, row) in &built {
+            if sub.parent() == Some(f.as_path()) {
+                children.push(row.clone());
+            }
+        }
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        if let Some(row) = data::aggregate_folder_row(&f, &children) {
+            built.insert(f.clone(), row);
+        }
+        cache.insert(f, children);
+    }
+    cache
 }
 
 /// The checkbox flow's scan, exposed for the env-gated crash repro test.
@@ -816,6 +875,13 @@ pub struct App {
     /// instant expansion and post-save folder re-aggregation.
     pub children_cache: HashMap<PathBuf, Vec<MusicFile>>,
 
+    /// The folder `children_cache` belongs to, and whether it covers the
+    /// whole subtree (a Search Subfolders scan or a Flat File scan). Both
+    /// list views are arrangements of this one cache, so switching views
+    /// is instant instead of a rescan.
+    pub cache_folder: Option<PathBuf>,
+    pub cache_full: bool,
+
 
     // Texture cache for cover art
     pub textures: HashMap<String, (egui::TextureHandle, std::time::Instant)>,
@@ -973,6 +1039,8 @@ impl App {
             expanding: None,
             bar_h: crate::ui_tabs::DEFAULT_BAR_H,
             children_cache: HashMap::new(),
+            cache_folder: None,
+            cache_full: false,
             textures: HashMap::new(),
             shot: None,
         }
@@ -1445,6 +1513,11 @@ impl App {
         }
         // A running expansion would apply rows into the new list; drop it.
         self.expanding = None;
+        // A scan for a different folder invalidates the cached tree.
+        if self.cache_folder.as_deref() != Some(path) {
+            self.children_cache.clear();
+            self.cache_full = false;
+        }
         // The tick box is captured now so a later click cannot change
         // the rules halfway through a background scan.
         let include_subfolders = self.search_subfolders;
@@ -1470,7 +1543,7 @@ impl App {
         self.address = path.display().to_string();
         self.undo_stack.clear();
         self.expanded_rows.clear();
-        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, total: 0, stuck: None, rx });
+        self.loading = Some(Loading { folder: path.to_path_buf(), sub: include_subfolders, seen: 0, total: 0, stuck: None, flat, rx });
         self.say(format!("Reading {}...", path.display()));
     }
 
@@ -1485,7 +1558,8 @@ impl App {
                     loading.stuck = stuck;
                 }
                 Ok(LoadEvent::Done { rows, children, unreadable }) => {
-                    self.finish_load(loading.folder.clone(), loading.sub, rows, children, unreadable);
+                    let flat = loading.flat;
+                    self.finish_load(loading.folder.clone(), loading.sub, flat, rows, children, unreadable);
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1639,14 +1713,24 @@ impl App {
         &mut self,
         folder: PathBuf,
         sub: bool,
+        flat: bool,
         mut files: Vec<MusicFile>,
         children: HashMap<PathBuf, Vec<MusicFile>>,
         unreadable: Vec<PathBuf>,
     ) {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        // The per-folder child rows power instant expansion and the
-        // post-save folder re-aggregation.
-        self.children_cache = children;
+        // The per-folder child rows power instant expansion, view swaps
+        // and the post-save folder re-aggregation. A flat scan produced
+        // plain file rows: derive the folder tree from them so both
+        // views stay available without a rescan.
+        if flat {
+            self.children_cache = derive_tree_cache(&files, &folder);
+            self.cache_full = true;
+        } else {
+            self.children_cache = children;
+            self.cache_full = sub;
+        }
+        self.cache_folder = Some(folder.clone());
         self.files = files;
         self.checked = vec![false; self.files.len()];
         self.focused = if self.files.is_empty() { None } else { Some(0) };
@@ -1698,6 +1782,117 @@ impl App {
         } else {
             self.say(format!("Read {} files...", self.files.len()));
         }
+    }
+
+    /// The Flat File Search tick was changed: swap to the other view
+    /// instantly when the last scan's data covers it, otherwise scan.
+    /// A running scan is abandoned first — dropping it stops its
+    /// workers, so unticking really does stop the scan.
+    pub fn apply_flat_toggle(&mut self, folder: &Path) {
+        self.loading = None;
+        self.expanding = None;
+        let usable =
+            self.cache_folder.as_deref() == Some(folder) && self.cache_full;
+        if !usable {
+            self.load_folder(folder);
+            return;
+        }
+        if self.flat_file_search {
+            self.show_flat_rows();
+        } else {
+            self.show_tree_rows();
+        }
+    }
+
+    /// The Search Subfolders tick was changed: same instant-swap rules
+    /// as the flat toggle. Ticking it needs a subtree scan; unticking it
+    /// always has the data (the cache's top level is the one-level view).
+    pub fn apply_subfolders_toggle(&mut self, folder: &Path) {
+        self.loading = None;
+        self.expanding = None;
+        let folder_ok = self.cache_folder.as_deref() == Some(folder);
+        if self.search_subfolders {
+            if folder_ok && self.cache_full {
+                self.show_tree_rows();
+            } else {
+                self.load_folder(folder);
+            }
+        } else if folder_ok && !self.children_cache.is_empty() {
+            self.show_one_level();
+        } else {
+            self.load_folder(folder);
+        }
+    }
+
+    /// Remaps the ticked and focused rows onto a new row list by path,
+    /// so ticks survive a view swap.
+    fn rechecked_after_rows(
+        &mut self,
+        old_files: &[MusicFile],
+        old_checked: &[bool],
+        old_focused: Option<usize>,
+    ) {
+        let old_paths: Vec<PathBuf> = old_files.iter().map(|f| f.path.clone()).collect();
+        let checked_paths: Vec<PathBuf> = old_checked
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c)
+            .filter_map(|(i, _)| old_paths.get(i).cloned())
+            .collect();
+        let focused_path = old_focused.and_then(|i| old_paths.get(i).cloned());
+        self.checked = self.files.iter().map(|f| checked_paths.contains(&f.path)).collect();
+        self.focused = focused_path
+            .and_then(|p| self.files.iter().position(|f| f.path == p))
+            .or(if self.files.is_empty() { None } else { Some(0) });
+        self.selection_anchor = self.focused;
+    }
+
+    /// Flat view: every music file under the loaded folder, from the
+    /// scan's cache — no re-reading.
+    fn show_flat_rows(&mut self) {
+        let old_files = std::mem::take(&mut self.files);
+        let old_checked = std::mem::take(&mut self.checked);
+        let old_focused = self.focused;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rows: Vec<MusicFile> = Vec::new();
+        for children in self.children_cache.values() {
+            for c in children {
+                if !c.is_dir && seen.insert(c.path.clone()) {
+                    rows.push(c.clone());
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.files = rows;
+        self.rechecked_after_rows(&old_files, &old_checked, old_focused);
+        self.say(format!(
+            "Flat view: {} files from the last scan (no rescan).",
+            self.files.len()
+        ));
+    }
+
+    /// Tree view: rebuild the folder rows from the scan's cache.
+    fn show_tree_rows(&mut self) {
+        self.expanded_rows.clear();
+        self.rebuild_rows_from_folder();
+        self.say("Folder view from the last scan (no rescan).");
+    }
+
+    /// One-level view (Search Subfolders off): the cache's top rows.
+    fn show_one_level(&mut self) {
+        let old_files = std::mem::take(&mut self.files);
+        let old_checked = std::mem::take(&mut self.checked);
+        let old_focused = self.focused;
+        let Some(folder) = self.folder.clone() else { return };
+        let rows = self
+            .children_cache
+            .get(&folder)
+            .cloned()
+            .unwrap_or_default();
+        self.files = rows;
+        self.expanded_rows.clear();
+        self.rechecked_after_rows(&old_files, &old_checked, old_focused);
+        self.say("One-level view from the last scan (no rescan).");
     }
 
     /// Resolve the folder typed into the address bar. `~` expands to the
@@ -3383,6 +3578,91 @@ mod tests {
             assert!(guard < 10000, "scan did not settle");
         }
     }
+
+    /// Toggling Flat File Search and back must not rescan: both views
+    /// come from the one scan's cache, and the file set is the same.
+    #[test]
+    fn flat_toggle_swaps_views_without_rescanning() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_flat_toggle_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let album_a = root.join("Artist A");
+        let album_b = root.join("Artist B");
+        std::fs::create_dir_all(&album_a).unwrap();
+        std::fs::create_dir_all(&album_b).unwrap();
+        std::fs::write(album_a.join("01 - one.wav"), silent_wav(1)).unwrap();
+        std::fs::write(album_a.join("02 - two.wav"), silent_wav(1)).unwrap();
+        std::fs::write(album_b.join("01 - three.wav"), silent_wav(1)).unwrap();
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        let tree_files: Vec<std::path::PathBuf> = app.files.iter().map(|f| f.path.clone()).collect();
+        assert!(app.files.iter().any(|f| f.is_dir), "tree view has folder rows");
+        let tree_len = app.files.len();
+
+        // Tick Flat File Search: instant, no scan started.
+        app.flat_file_search = true;
+        app.apply_flat_toggle(&root);
+        assert!(app.loading.is_none(), "flat swap must not start a scan");
+        assert!(app.files.iter().all(|f| !f.is_dir), "flat view has only files");
+        assert_eq!(app.files.len(), 3, "every music file, once");
+        let flat_files: Vec<std::path::PathBuf> = app.files.iter().map(|f| f.path.clone()).collect();
+        let mut cache_files: Vec<std::path::PathBuf> = app
+            .children_cache
+            .values()
+            .flatten()
+            .filter(|f| !f.is_dir)
+            .map(|f| f.path.clone())
+            .collect();
+        cache_files.sort();
+        let mut flat_sorted = flat_files.clone();
+        flat_sorted.sort();
+        assert_eq!(flat_sorted, cache_files, "flat rows come from the same scan");
+
+        // Untick: back to the tree, same rows, no scan.
+        app.flat_file_search = false;
+        app.apply_flat_toggle(&root);
+        assert!(app.loading.is_none(), "tree swap must not start a scan");
+        assert_eq!(app.files.len(), tree_len);
+        assert!(app.files.iter().any(|f| f.is_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Unticking Flat File Search while a scan is running cancels it and
+    /// restores the previous view from the cache instead of rescanning.
+    #[test]
+    fn toggling_mid_scan_stops_it() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_toggle_cancel_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let album = root.join("Artist");
+        std::fs::create_dir_all(&album).unwrap();
+        for n in 0..4 {
+            std::fs::write(album.join(format!("0{n} - song.wav")), silent_wav(1)).unwrap();
+        }
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        let tree_len = app.files.len();
+
+        // Refresh with the flat tick on starts a genuine rescan; the
+        // cache from the first scan stays valid (same folder).
+        app.flat_file_search = true;
+        app.load_folder(&root);
+        assert!(app.loading.is_some(), "a real scan is running");
+        app.flat_file_search = false;
+        app.apply_flat_toggle(&root);
+        assert!(app.loading.is_none(), "unticking stopped the scan");
+        assert_eq!(app.files.len(), tree_len, "tree view restored from cache");
+        assert!(app.files.iter().any(|f| f.is_dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 
     /// A minimal silent mono 16-bit 44.1 kHz WAV (RIFF), which lofty can
     /// read like any real music file.

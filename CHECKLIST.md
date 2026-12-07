@@ -784,3 +784,26 @@
 - Tests pass; release built; tarball repackaged; Windows sources
   synced. The old background installer installs the new binary when
   the running app closes.
+
+## Round: flat/folder view switches no longer rescan (2026-12-07)
+
+- Reported: with the full 20,901-file library scanned in subfolder
+  view, ticking Flat File Search started a complete rescan; unticking
+  did not stop the running scan and forced another rescan.
+- The scan's per-folder children cache is now the single source for
+  both list views: after a Flat File scan the folder tree is derived
+  from the file rows (grouped by parent, folder rows aggregated
+  bottom-up - derive_tree_cache), and the flat list is collected from
+  the cache. cache_folder/cache_full track what the cache covers.
+- Ticks and focus are remapped by path across swaps; a running scan is
+  abandoned when a toggle is flipped (dropping it stops its workers),
+  and Refresh (Ctrl+R) still genuinely rescans.
+- The Search Subfolders toggle uses the same rules: unticking is always
+  instant (the cache top level is the one-level view), ticking is
+  instant when the cache already covers the subtree.
+- Caveat noted in the code: a tree derived from a flat scan cannot
+  include folders with no music beneath them (a flat scan never visits
+  them); a folder scan populates those normally.
+- 73 tests pass (two new: instant flat/tree swap without a scan; a
+  running scan stopped by unticking); binary installed, tarball
+  repackaged, Windows sources synced.
