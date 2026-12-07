@@ -607,3 +607,30 @@
 - Verified headlessly: the Search Subfolders flow over the real library
   loads 1,062 folder rows and runs clean. 67 tests pass; binary
   reinstalled, tarball repackaged, Windows sources synced.
+
+## Round: background folder expansion (2026-12-06)
+
+- Reported: "Application Not Responding" when expanding folders with many
+  subfolders, plus apparent crashes and a folder showing as expanded
+  without its rows appearing. Expanding an artist folder ran
+  read_child_rows on the UI thread (90 album subfolders = tens of seconds
+  of tag reads), and rebuild_rows_from_folder re-walked the whole loaded
+  library on every expand/collapse. The "crashes" were the frozen app
+  being killed.
+- Fixes:
+  - Expansion is asynchronous: toggle_row_expand spawns a worker that
+    reads the child rows and sends them back; App.expanding tracks the
+    running expansion, poll_expanding applies it (called alongside
+    poll_loading/poll_saving), and toggle ignores a click for a folder
+    that is already expanding. The freeze and the kills are gone.
+  - rebuild_rows_from_folder reuses the loaded folder's cached one-level
+    rows (App.root_children, set at finish_load) instead of re-walking
+    the library on every toggle.
+  - load_folder drops a running expansion so rows cannot land in a new
+    list.
+- Double-click on the folder icon or name already toggled expansion (the
+  row's response covers the whole row); with the freeze gone it now feels
+  instant.
+- Tests: settle() and the expansion tests wait via poll_expanding. 67
+  tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

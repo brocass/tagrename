@@ -319,6 +319,14 @@ pub enum LoadEvent {
     Done(Vec<MusicFile>),
 }
 
+/// A folder expansion running in the background. Expanding an artist
+/// folder reads every album subfolder's files - seconds for a folder with
+/// many subfolders, so it must not run on the UI thread.
+pub struct Expanding {
+    pub folder: PathBuf,
+    rx: std::sync::mpsc::Receiver<Vec<MusicFile>>,
+}
+
 /// A background folder scan running in the background (the person's library holds
 /// ~20,000 files in ~1,000 artist folders — reading it on the UI thread
 /// would look like a freeze).
@@ -634,6 +642,13 @@ pub struct App {
     /// Tag writes running in the background, if any.
     pub saving: Option<Saving>,
 
+    /// A folder expansion running in the background, if any.
+    pub expanding: Option<Expanding>,
+
+    /// The loaded folder's one-level rows (the tree's top entries), cached
+    /// so row rebuilds do not re-read the folder every time.
+    pub root_children: Vec<MusicFile>,
+
     // Texture cache for cover art
     pub textures: HashMap<String, egui::TextureHandle>,
 
@@ -787,6 +802,8 @@ impl App {
             dlg,
             loading: None,
             saving: None,
+            expanding: None,
+            root_children: Vec::new(),
             textures: HashMap::new(),
             shot: None,
         }
@@ -986,6 +1003,16 @@ impl App {
     pub fn toggle_row_expand(&mut self, i: usize) {
         let path = self.files[i].path.clone();
         if !self.files[i].is_dir { return; }
+        // An expansion of this folder is already running; clicking again
+        // would queue a duplicate read.
+        if self
+            .expanding
+            .as_ref()
+            .map(|e| e.folder == path)
+            .unwrap_or(false)
+        {
+            return;
+        }
         if self.expanded_rows.contains_key(&path) {
             let remove: Vec<PathBuf> = self.expanded_rows.keys().filter(|k| k.starts_with(&path) && **k != path).cloned().collect();
             for k in remove { self.expanded_rows.remove(&k); }
@@ -993,13 +1020,46 @@ impl App {
             self.rebuild_rows_from_folder();
             return;
         }
-        let children = read_child_rows(&path);
-        self.expanded_rows.insert(path, children);
-        self.rebuild_rows_from_folder();
+        // Expansion reads every subfolder's files (a folder with many
+        // subfolders takes tens of seconds) - run it on a worker thread
+        // and apply the rows when they arrive.
+        if self.expanding.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = path.clone();
+        std::thread::spawn(move || {
+            let children = read_child_rows(&folder);
+            let _ = tx.send(children);
+        });
+        self.expanding = Some(Expanding { folder: path, rx });
+    }
+
+    /// Apply finished background folder expansions (called every frame).
+    pub fn poll_expanding(&mut self) {
+        let Some(mut exp) = self.expanding.take() else { return };
+        match exp.rx.try_recv() {
+            Ok(children) => {
+                self.expanded_rows.insert(exp.folder.clone(), children);
+                self.rebuild_rows_from_folder();
+                // The worker drops its sender after the one event; the
+                // expansion is complete.
+                self.expanding = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.expanding = Some(exp);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.expanding = None;
+            }
+        }
     }
 
     fn rebuild_rows_from_folder(&mut self) {
-        let Some(folder) = self.folder.clone() else { return; };
+        let Some(folder) = self.folder.clone() else { return };
+        // The loaded folder's one-level rows are cached; re-reading them
+        // on every expand/collapse re-walked the whole library.
+        let root_children = self.root_children.clone();
         fn collect(path: &Path, expanded: &HashMap<PathBuf, Vec<MusicFile>>, out: &mut Vec<MusicFile>) {
             let Some(children) = expanded.get(path) else { return; };
             for c in children {
@@ -1010,7 +1070,7 @@ impl App {
             }
         }
         let mut rows = Vec::new();
-        for row in read_child_rows(&folder) {
+        for row in root_children {
             let p = row.path.clone();
             let is_dir = row.is_dir;
             rows.push(row);
@@ -1147,6 +1207,8 @@ impl App {
             self.tree_selected = Some(path.to_path_buf());
             return;
         }
+        // A running expansion would apply rows into the new list; drop it.
+        self.expanding = None;
         // The tick box is captured now so a later click cannot change
         // the rules halfway through a background scan.
         let include_subfolders = self.search_subfolders;
@@ -1311,6 +1373,9 @@ impl App {
 
     fn finish_load(&mut self, folder: PathBuf, sub: bool, mut files: Vec<MusicFile>) {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        // The loaded rows are the folder's one-level children; row
+        // rebuilds reuse this cache instead of re-reading the folder.
+        self.root_children = files.clone();
         self.files = files;
         self.checked = vec![false; self.files.len()];
         self.focused = if self.files.is_empty() { None } else { Some(0) };
@@ -2773,6 +2838,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_expanding();
             app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
@@ -2780,6 +2846,13 @@ mod tests {
         }
         // Expand the artist folder so the album row exists.
         app.toggle_row_expand(0);
+        let mut guard = 0;
+        while app.expanding.is_some() {
+            app.poll_expanding();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "artist expansion did not settle");
+        }
         let Some(album_row) = app
             .files
             .iter()
@@ -2789,6 +2862,13 @@ mod tests {
         };
         assert_eq!(app.files[album_row].fields.genre, "", "no genres yet");
         app.toggle_row_expand(album_row);
+        let mut guard = 0;
+        while app.expanding.is_some() {
+            app.poll_expanding();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "expansion did not settle");
+        }
 
         // Write a genre onto one file of Album A in the background.
         let one_index = app
@@ -2870,6 +2950,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_expanding();
             app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
@@ -3026,6 +3107,7 @@ mod tests {
         let mut guard = 0;
         while app.loading.is_some() {
             app.poll_loading();
+            app.poll_expanding();
             app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(5));
             guard += 1;

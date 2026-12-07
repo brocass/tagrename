@@ -32,6 +32,7 @@ pub fn update(app: &mut App, root: &mut Ui) {
     // Pick up background folder-scan progress / results (the person's
     // library is thousands of files; the read must not freeze the UI).
     app.poll_loading();
+    app.poll_expanding();
     app.poll_saving();
 
     window_chrome(root, &ctx);
@@ -1774,8 +1775,9 @@ mod tests {
     /// Open reads the folder on a background thread: wait until it lands.
     fn settle(app: &mut crate::ui::App) {
         let mut guard = 0;
-        while app.loading.is_some() {
+        while app.loading.is_some() || app.expanding.is_some() {
             app.poll_loading();
+            app.poll_expanding();
             app.poll_saving();
             std::thread::sleep(std::time::Duration::from_millis(2));
             guard += 1;
@@ -1801,7 +1803,9 @@ mod tests {
         assert!(app.files[0].is_dir);
         assert_eq!(app.files[0].fields.track, "1", "folder shows its file count");
 
+        // Expansion is asynchronous now: the rows arrive via poll_expanding.
         app.toggle_row_expand(0);
+        settle(&mut app);
         assert_eq!(app.files.len(), 2, "expanding reveals the folder's file");
         assert!(!app.files[1].is_dir);
         assert_eq!(row_depth(&app, &app.files[1].path), 1);
@@ -1809,6 +1813,7 @@ mod tests {
         app.select_all_visible();
         assert!(app.checked.iter().all(|c| *c), "Ctrl+A selects folder and file");
         app.toggle_row_expand(0);
+        settle(&mut app);
         assert_eq!(app.files.len(), 1, "collapsing hides the children again");
         let _ = std::fs::remove_dir_all(&root);
     }
