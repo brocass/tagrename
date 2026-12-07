@@ -2740,7 +2740,7 @@ mod scan_repro {
         let result = std::panic::catch_unwind(|| {
             let (tx, rx) = std::sync::mpsc::channel();
             let rows = crate::ui::scan_folder_rows_pub(&root, true, &tx);
-            println!("sub rows: {}", rows.len());
+            println!("sub rows: {}", rows.0.len());
         });
         println!("scan finished in {:?} (ok={})", start.elapsed(), result.is_ok());
     }

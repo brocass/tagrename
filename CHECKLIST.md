@@ -708,3 +708,16 @@
 - Tests: uniform genres show at the folder level; differing genres blank;
   (join_limited kept for the tag-kind column). 70 tests pass; binary
   reinstalled, tarball repackaged, Windows sources synced.
+
+## Round: duplicate folder rows in the subtree scan (2026-12-07)
+
+- Reported: folders "aren't expanding" after the whole-tree scan change.
+  Root cause: the subtree walk pushed the loaded folder itself into the
+  folders list (walkdir yields the start entry), so the folders list held
+  the root twice; the bottom-up folder-row build then ran the root twice
+  and its children list gained a duplicate of its own folder row - every
+  folder row appeared twice and expansion looked broken.
+- Fix: dedupe the folders list after the walk.
+- 70 tests pass (the env-gated TAGRENAME_SCAN_DEBUG print added for scan
+  debugging); binary reinstalled, tarball repackaged, Windows sources
+  synced.

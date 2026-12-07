@@ -317,7 +317,10 @@ pub const MIN_COL_W: f32 = 30.0;
 pub enum LoadEvent {
     /// Files read so far, and the total that was found (0 until known).
     Progress { done: usize, total: usize },
-    Done(Vec<MusicFile>),
+    Done {
+        rows: Vec<MusicFile>,
+        children: HashMap<PathBuf, Vec<MusicFile>>,
+    },
 }
 
 /// A folder expansion running in the background. Expanding an artist
@@ -445,39 +448,118 @@ pub fn scan_folder_rows_pub(
     path: &Path,
     include_subfolders: bool,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> Vec<crate::data::MusicFile> {
+) -> (Vec<crate::data::MusicFile>, HashMap<PathBuf, Vec<crate::data::MusicFile>>) {
     scan_folder_rows(path, include_subfolders, tx)
 }
 
+/// The Search Subfolders scan: reads every audio file below `path` once
+/// (parallel, with progress), then derives the folder rows in memory so
+/// each folder row carries the values common to all tracks beneath it -
+/// an artist whose albums share a genre shows it at the artist level.
+/// Also returns the per-folder child rows for instant expansion.
 fn scan_folder_rows(
     path: &Path,
     include_subfolders: bool,
     tx: &std::sync::mpsc::Sender<LoadEvent>,
-) -> Vec<MusicFile> {
-    let mut slots: Vec<Option<MusicFile>> = Vec::new();
-    let mut file_jobs: Vec<(usize, PathBuf)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(path) {
+) -> (Vec<MusicFile>, HashMap<PathBuf, Vec<MusicFile>>) {
+    // 1) Walk the tree: every audio file, every folder below `path`.
+    let mut all_files: Vec<PathBuf> = Vec::new();
+    let mut folders: Vec<PathBuf> = vec![path.to_path_buf()];
+    if include_subfolders {
+        for e in walkdir::WalkDir::new(path).into_iter().flatten() {
+            if e.file_type().is_dir() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.starts_with('.') {
+                    folders.push(e.path().to_path_buf());
+                }
+            } else if data::is_audio_file(e.path()) {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.starts_with('.') {
+                    all_files.push(e.path().to_path_buf());
+                }
+            }
+        }
+        // walkdir yields the root itself; dedupe.
+        folders.sort();
+        folders.dedup();
+    } else if let Ok(rd) = std::fs::read_dir(path) {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
         for e in entries {
             let p = e.path();
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with('.') { continue; }
-            if p.is_dir() {
-                if include_subfolders {
-                    if let Some(m) = data::read_folder_row(&p) { slots.push(Some(m)); }
-                } else {
-                    slots.push(None);
-                }
-            } else if data::is_audio_file(&p) {
-                file_jobs.push((slots.len(), p));
-                slots.push(None);
+            if p.is_file() && data::is_audio_file(&p) {
+                all_files.push(p);
             }
         }
     }
-    let total = file_jobs.len();
-    let rows = read_rows_parallel(slots, file_jobs, total, tx);
-    rows.into_iter().flatten().collect()
+
+    // 2) Read every file's tags in parallel, keeping the walk order.
+    let total = all_files.len();
+    let slots = vec![None; total];
+    let jobs: Vec<(usize, PathBuf)> = (0..total).zip(all_files.iter().cloned()).collect();
+    let rows = read_rows_parallel(slots, jobs, total, tx);
+
+    // 3) Group the file rows by their parent folder.
+    let mut by_folder: HashMap<PathBuf, Vec<MusicFile>> = HashMap::new();
+    for (i, fpath) in all_files.iter().enumerate() {
+        if let Some(row) = &rows[i] {
+            let parent = fpath.parent().unwrap_or(path).to_path_buf();
+            by_folder.entry(parent).or_default().push(row.clone());
+        }
+    }
+
+    // 4) Build the folder rows bottom-up (deepest first): a folder row
+    //    aggregates its direct file rows plus its subfolders' folder rows.
+    let mut folder_rows: HashMap<PathBuf, MusicFile> = HashMap::new();
+    let mut folders_by_depth: Vec<(usize, PathBuf)> = folders
+        .iter()
+        .map(|f| {
+            let depth = f.components().count();
+            (depth, f.clone())
+        })
+        .collect();
+    folders_by_depth.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, folder) in folders_by_depth {
+        let mut children: Vec<MusicFile> = by_folder.get(&folder).cloned().unwrap_or_default();
+        if include_subfolders {
+            if let Ok(rd) = std::fs::read_dir(&folder) {
+                let mut subnames: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .filter(|p| folder_rows.contains_key(p))
+                    .collect();
+                subnames.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+                for sub in subnames {
+                    if let Some(row) = folder_rows.get(&sub) {
+                        children.push(row.clone());
+                    }
+                }
+            }
+        }
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        if let Some(row) = data::aggregate_folder_row(&folder, &children) {
+            folder_rows.insert(folder.clone(), row);
+        }
+        by_folder.insert(folder, children);
+    }
+
+    // 5) The visible rows: the loaded folder's direct children (folder
+    //    rows plus any files directly in it), and the children map for
+    //    instant expansion.
+    let mut children: HashMap<PathBuf, Vec<MusicFile>> = HashMap::new();
+    for (folder, mut kids) in by_folder {
+        kids.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.insert(folder, kids);
+    }
+    let top = children.get(path).cloned().unwrap_or_default();
+    #[cfg(test)]
+    if std::env::var_os("TAGRENAME_SCAN_DEBUG").is_some() {
+        for f in &top {
+            println!("SCANROW: is_dir={} name={:?}", f.is_dir, f.name);
+        }
+    }
+    (top, children)
 }
 
 /// Flat File Search: every music file below `path`, in one list, with no
@@ -646,6 +728,10 @@ pub struct App {
     /// A folder expansion running in the background, if any.
     pub expanding: Option<Expanding>,
 
+    /// Every scanned folder's direct child rows, keyed by folder path:
+    /// instant expansion and post-save folder re-aggregation.
+    pub children_cache: HashMap<PathBuf, Vec<MusicFile>>,
+
     /// The loaded folder's one-level rows (the tree's top entries), cached
     /// so row rebuilds do not re-read the folder every time.
     pub root_children: Vec<MusicFile>,
@@ -804,6 +890,7 @@ impl App {
             loading: None,
             saving: None,
             expanding: None,
+            children_cache: HashMap::new(),
             root_children: Vec::new(),
             textures: HashMap::new(),
             shot: None,
@@ -1021,6 +1108,12 @@ impl App {
             self.rebuild_rows_from_folder();
             return;
         }
+        // The scan cached every folder's children: instant expansion.
+        if let Some(children) = self.children_cache.get(&path).cloned() {
+            self.expanded_rows.insert(path, children);
+            self.rebuild_rows_from_folder();
+            return;
+        }
         // Expansion reads every subfolder's files (a folder with many
         // subfolders takes tens of seconds) - run it on a worker thread
         // and apply the rows when they arrive.
@@ -1038,6 +1131,45 @@ impl App {
             let _ = tx.send((children, folder_row));
         });
         self.expanding = Some(Expanding { folder: path, rx });
+    }
+
+    /// Re-aggregates a folder row from the scan's cached children, then
+    /// propagates upward: the changed album row updates the artist row,
+    /// which updates the loaded folder's own entry, and so on.
+    fn recompute_folder_row(&mut self, folder: &Path) {
+        let Some(children) = self.children_cache.get(folder).cloned() else {
+            return;
+        };
+        let Some(mut row) = data::aggregate_folder_row(folder, &children) else {
+            return;
+        };
+        // Update the visible row (if the folder row is on screen).
+        if let Some(i) = self
+            .files
+            .iter()
+            .position(|f| f.is_dir && f.path == row.path)
+        {
+            self.files[i] = row.clone();
+        }
+        // Keep the scan's cache entry for this folder in sync, and let the
+        // parent folder re-aggregate from it.
+        self.cache_replace_folder(&row);
+        if let Some(parent) = folder.parent().map(|p| p.to_path_buf()) {
+            if self.children_cache.contains_key(&parent) {
+                self.recompute_folder_row(&parent);
+            }
+        }
+    }
+
+    /// Replaces a folder's row in its parent's cached children list.
+    fn cache_replace_folder(&mut self, row: &MusicFile) {
+        if let Some(parent) = row.path.parent().map(|p| p.to_path_buf()) {
+            if let Some(children) = self.children_cache.get_mut(&parent) {
+                if let Some(slot) = children.iter_mut().find(|c| c.path == row.path) {
+                    *slot = row.clone();
+                }
+            }
+        }
     }
 
     /// Apply finished background folder expansions (called every frame).
@@ -1230,12 +1362,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let scan_path = path.to_path_buf();
         std::thread::spawn(move || {
-            let rows = if include_subfolders && flat {
-                scan_flat_rows(&scan_path, &tx)
+            let (rows, children) = if include_subfolders && flat {
+                (scan_flat_rows(&scan_path, &tx), HashMap::new())
             } else {
                 scan_folder_rows(&scan_path, include_subfolders, &tx)
             };
-            let _ = tx.send(LoadEvent::Done(rows));
+            let _ = tx.send(LoadEvent::Done { rows, children });
         });
         self.files.clear();
         self.checked.clear();
@@ -1260,8 +1392,8 @@ impl App {
                     loading.seen = done;
                     loading.total = total;
                 }
-                Ok(LoadEvent::Done(files)) => {
-                    self.finish_load(loading.folder.clone(), loading.sub, files);
+                Ok(LoadEvent::Done { rows, children }) => {
+                    self.finish_load(loading.folder.clone(), loading.sub, rows, children);
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1359,7 +1491,24 @@ impl App {
                     // The row list may have been reloaded while the writes
                     // ran; only replace the row the job was queued for.
                     if index < self.files.len() && self.files[index].path == path {
-                        self.files[index] = file;
+                        self.files[index] = file.clone();
+                    }
+                    // Keep the scan's per-folder children cache in sync so
+                    // the folder rows re-aggregate from current data.
+                    if let Some(parent) = path.parent().map(|p| p.to_path_buf()) {
+                        if let Some(children) = self.children_cache.get_mut(&parent) {
+                            if let Some(slot) =
+                                children.iter_mut().find(|c| c.path == path)
+                            {
+                                *slot = file.clone();
+                            }
+                        }
+                    }
+                    // The album row above the file re-aggregates, then the
+                    // artist row above that, up to the loaded folder.
+                    let folder = path.parent().map(|p| p.to_path_buf());
+                    if let Some(folder) = folder {
+                        self.recompute_folder_row(&folder);
                     }
                 }
                 Ok(SaveEvent::FolderRow(row)) => {
@@ -1411,11 +1560,20 @@ impl App {
         }
     }
 
-    fn finish_load(&mut self, folder: PathBuf, sub: bool, mut files: Vec<MusicFile>) {
+    fn finish_load(
+        &mut self,
+        folder: PathBuf,
+        sub: bool,
+        mut files: Vec<MusicFile>,
+        children: HashMap<PathBuf, Vec<MusicFile>>,
+    ) {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         // The loaded rows are the folder's one-level children; row
         // rebuilds reuse this cache instead of re-reading the folder.
         self.root_children = files.clone();
+        // The per-folder child rows power instant expansion and the
+        // post-save folder re-aggregation.
+        self.children_cache = children;
         self.files = files;
         self.checked = vec![false; self.files.len()];
         self.focused = if self.files.is_empty() { None } else { Some(0) };
@@ -3172,6 +3330,7 @@ mod tests {
         app.search_subfolders = true;
         app.load_folder(&root);
         settle(&mut app);
+        for f in &app.files { println!("ROW: is_dir={} name={:?} parent={:?}", f.is_dir, f.name, f.path.parent()); }
         assert_eq!(app.files.len(), 1);
         assert!(app.files[0].is_dir);
         assert_eq!(app.files[0].name, "Artist One");

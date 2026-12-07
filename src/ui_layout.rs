@@ -1338,12 +1338,19 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                 for (pos, cs) in visible.iter().enumerate() {
                     let shift = if pos == 0 { row_shift } else { 0.0 };
                     let avail = (cs.width - shift - 6.0).max(24.0);
+                    // Folder rows read as quieter than real music files,
+                    // in every theme.
+                    let cell_color = if app.files[i].is_dir {
+                        c_text_dim()
+                    } else {
+                        c_text()
+                    };
                     ui.painter().text(
                         egui::pos2(col_x + 2.0 + shift, y),
                         egui::Align2::LEFT_CENTER,
                         truncate(&cells[cs.id], avail),
                         egui::FontId::proportional(14.0),
-                        c_text(),
+                        cell_color,
                     );
                     col_x += cs.width;
                 }
