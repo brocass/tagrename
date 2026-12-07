@@ -915,3 +915,17 @@
 - 79 tests pass (new: gathered rows and their ticks leave with the
   editor, and a later session gathers only its own folder's files);
   binary installed, tarball repackaged, Windows sources synced.
+
+## Round: the status bar explains itself (2026-12-07)
+
+- Asked: what does "Mode: All" mean, and why does it never change?
+- It is the tag-type filter inherited from the original's status bar
+  (Options -> Mode: All / ID3v2 / WMA / Ogg-Flac / Mp4-M4a / APEv2);
+  the list shows only files with that tag kind. It never changed
+  because the menu was never opened.
+- The status-bar label is now clickable (cycles the modes, tooltip
+  explains it) and the active text filter is shown next to it in accent
+  colour ("Filter: Artist = tara clerkin trio") while it is on - an
+  empty filtered list no longer looks like a mystery.
+- 79 tests pass; binary built (installed on app close); tarball
+  repackaged, Windows sources synced.

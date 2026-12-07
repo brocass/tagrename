@@ -726,10 +726,61 @@ fn status_bar(app: &mut App, root: &mut Ui) {
                         }
                         ui.separator();
                     }
-                    ui.label(
+                    // The active filter, so a filtered list is recognisable
+                    // at a glance (an empty filtered list otherwise just
+                    // looks broken).
+                    if app.filter_active {
+                        ui.separator();
+                        let field = crate::ui::FILTER_FIELDS
+                            .get(app.filter_field)
+                            .copied()
+                            .unwrap_or("File name");
+                        let text = app.filter_text.trim();
+                        ui.label(
+                            RichText::new(format!(
+                                "Filter: {} = {}",
+                                field,
+                                if text.is_empty() { "(empty)" } else { text }
+                            ))
+                            .color(c_accent())
+                            .size(13.5),
+                        );
+                    }
+                    // The tag-type filter, inherited from the original's
+                    // status bar: the list shows only files with that tag
+                    // type (Options → Mode has the same menu). Clicking it
+                    // cycles, so the label is discoverable where it sits.
+                    let mode_text = ui.label(
                         RichText::new(format!("Mode: {}", app.view_mode.label()))
                             .color(c_text_dim())
                             .size(13.5),
+                    );
+                    let mode_resp = ui.interact(
+                        mode_text.rect,
+                        ui.scope_id().with("mode_cycle"),
+                        egui::Sense::click(),
+                    );
+                    if mode_resp.clicked() {
+                        let order = [
+                            crate::ui::ViewMode::All,
+                            crate::ui::ViewMode::Id3v2,
+                            crate::ui::ViewMode::Wma,
+                            crate::ui::ViewMode::Vorbis,
+                            crate::ui::ViewMode::Mp4,
+                            crate::ui::ViewMode::Ape,
+                        ];
+                        let idx = order
+                            .iter()
+                            .position(|m| *m == app.view_mode)
+                            .unwrap_or(0);
+                        app.view_mode = order[(idx + 1) % order.len()];
+                        app.say(format!(
+                            "Mode: {} — the list shows only files with that tag type.",
+                            app.view_mode.label()
+                        ));
+                    }
+                    mode_resp.on_hover_text(
+                        "Filters the list by tag type: All, ID3v2, WMA, Ogg/Flac (Vorbis), Mp4/M4a, APEv2.\nClick to cycle. Options → Mode has the same choice.",
                     );
                 });
             });
