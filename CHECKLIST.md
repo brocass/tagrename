@@ -890,3 +890,28 @@
 - 78 tests pass (new: two saves started back-to-back - the first runs,
   the second queues, both land on their own files); binary installed,
   tarball repackaged, Windows sources synced.
+
+## Round: the tag misdirect explained and fixed; incremental filter (2026-12-07)
+
+- Second misdirect report (Teel's genre landed on Tara Clerkin Trio's
+  tracks), and the follow-up screenshot showed an album's tracks
+  duplicated while filtering. Together they exposed the real
+  mechanism: Edit Selected Tags on a ticked FOLDER row gathers every
+  file beneath it (walkdir) and APPENDS those rows to the visible
+  list, ticked - and they stayed there after the editor closed. Every
+  later multi-edit silently included the leftovers: the doubling
+  (10 -> 20) and tags written onto a previous release's tracks.
+- Fix: the gathered rows are tracked by path (gathered_paths) and
+  removed - with their ticks - when the tag editor closes
+  (close_tag_editor_gather, hooked at the dialog's close point). The
+  tracker resets wherever the list is rebuilt (rebuild, load, view
+  swaps), since those drop the appended rows anyway.
+- Defence in depth: a finished save batch now clears the ticks (the
+  edit consumed the selection), so no leftover selection can join a
+  later operation.
+- Filter: a bare word (no * or ?) now matches anywhere in the value
+  (contains), so "tara clerkin tri" finds Tara Clerkin Trio while
+  typing; explicit wildcards keep the PathMatchSpec semantics.
+- 79 tests pass (new: gathered rows and their ticks leave with the
+  editor, and a later session gathers only its own folder's files);
+  binary installed, tarball repackaged, Windows sources synced.

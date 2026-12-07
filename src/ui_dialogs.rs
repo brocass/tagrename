@@ -1480,6 +1480,9 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
     if let Some(mut ed) = app.dlg.tag_editor.take() {
         if crate::ui_tageditor::show(ctx, app, &mut ed) {
             app.dlg.tag_editor = Some(ed);
+        } else {
+            // The editor closed: gathered folder-tick rows go away.
+            app.close_tag_editor_gather();
         }
     }
 
