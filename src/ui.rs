@@ -299,6 +299,7 @@ pub enum SortColumn {
     Size,
     Hz,
     Subfolders,
+    AlbumArtist,
 }
 
 /// One file-list column: its index in the column table, its width in
@@ -650,7 +651,7 @@ pub struct App {
     pub root_children: Vec<MusicFile>,
 
     // Texture cache for cover art
-    pub textures: HashMap<String, egui::TextureHandle>,
+    pub textures: HashMap<String, (egui::TextureHandle, std::time::Instant)>,
 
     // Screenshot mode
     pub shot: Option<crate::ShotState>,
@@ -1505,6 +1506,7 @@ impl App {
             }),
             // Folder rows only; files report 0.
             "Subfolders" => FilterValue::Text(f.subfolder_count.to_string()),
+            "Album Artist" => txt(f.fields.get(AlbumArtist)),
             "BPM" => txt(f.fields.get(Bpm)),
             "Copyright" => txt(f.fields.get(Copyright)),
             "URL" => txt(f.fields.get(Url)),
@@ -1568,6 +1570,7 @@ impl App {
                     // Folder rows only; zero-padded so "most subfolders"
                     // sorts predictably in both directions.
                     SortColumn::Subfolders => format!("{:04}", f.subfolder_count),
+                    SortColumn::AlbumArtist => f.fields.album_artist.to_lowercase(),
                 }
             };
             if asc {
@@ -1666,19 +1669,56 @@ impl App {
         }
     }
 
+    /// The number of cover textures kept before least-recently-used
+    /// entries are dropped. Covers are re-decoded from disk on demand,
+    /// so eviction is cheap; unbounded growth was OOM-killing the app
+    /// after long browsing sessions.
+    const TEXTURE_CACHE_MAX: usize = 24;
+    const TEXTURE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
     pub fn cover_texture(&mut self, ctx: &Context, key: &str, bytes: &[u8]) -> Option<&egui::TextureHandle> {
+        let now = std::time::Instant::now();
         if !self.textures.contains_key(key) {
             if let Ok(img) = image::load_from_memory(bytes) {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                 let tex = ctx.load_texture(key, color, egui::TextureOptions::default());
-                self.textures.insert(key.to_string(), tex);
+                self.textures.insert(key.to_string(), (tex, now));
             } else {
                 return None;
             }
         }
-        self.textures.get(key)
+        if let Some(entry) = self.textures.get_mut(key) {
+            entry.1 = now;
+        }
+        // Evict least-recently-used covers once the cache outgrows its cap
+        // (or entries have clearly expired).
+        if self.textures.len() > Self::TEXTURE_CACHE_MAX {
+            let expired: Vec<String> = self
+                .textures
+                .iter()
+                .filter(|(_, (_, stamp))| now.duration_since(*stamp) > Self::TEXTURE_CACHE_TTL)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                self.textures.remove(&k);
+            }
+            while self.textures.len() > Self::TEXTURE_CACHE_MAX {
+                let oldest = self
+                    .textures
+                    .iter()
+                    .min_by_key(|(_, (_, stamp))| *stamp)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        self.textures.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.textures.get(key).map(|(tex, _)| tex)
     }
 
     /// The Rename Files action (actMainFunctions_Rename).

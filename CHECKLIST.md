@@ -650,3 +650,24 @@
   Subfolders descending, expands an album, and asserts the artist, album
   and file rows stay adjacent in order. 68 tests pass; binary reinstalled,
   tarball repackaged, Windows sources synced.
+
+## Round: bounded cover-texture cache and the Album Artist column (2026-12-06)
+
+- Reported: crashes when double-clicking folders (even to collapse them).
+  No panic or coredump in the journal, but one app instance peaked at
+  2.8 GB of memory: the cover-texture cache (HashMap<String,
+  TextureHandle>) keyed by the cover Arc's address grew without bound -
+  every focused file loaded its cover as a new GPU texture and nothing
+  was ever evicted. Long browsing sessions hit the OOM killer, which
+  kills without a panic - matching the silent crashes.
+- Fix: the texture cache is bounded - each entry carries its last-use
+  time; when the cache outgrows 24 textures, least-recently-used entries
+  (older than 120 s) are evicted. Covers re-decode from disk on demand
+  (ensure_cover/read_cover), so eviction is invisible beyond one
+  re-decode.
+- New "Album Artist" column (id 13, after Subfolders; appending keeps
+  saved column widths aligned): folder rows aggregate album artists, file
+  rows show their album artist. Sortable (SortColumn::AlbumArtist) and in
+  the Filter by dropdown and View > Columns menu.
+- 68 tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

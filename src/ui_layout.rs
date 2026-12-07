@@ -978,7 +978,7 @@ fn tree_node(
     }
 }
 
-pub const COLS: [(&str, f32, SortColumn); 13] = [
+pub const COLS: [(&str, f32, SortColumn); 14] = [
     ("File Name", 250.0, SortColumn::Name),
     ("Artist", 140.0, SortColumn::Artist),
     ("Title", 170.0, SortColumn::Title),
@@ -994,6 +994,7 @@ pub const COLS: [(&str, f32, SortColumn); 13] = [
     ("Size", 62.0, SortColumn::Size),
     ("Hz", 52.0, SortColumn::Hz),
     ("Subfolders", 74.0, SortColumn::Subfolders),
+    ("Album Artist", 120.0, SortColumn::AlbumArtist),
 ];
 
 /// The default column layout: every column shown, in the table's order.
@@ -1236,9 +1237,10 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                 } else {
                     app.files[i].sample_rate.to_string()
                 };
-                let cells: [String; 13] = [
+                let cells: [String; 14] = [
                     name,
                     app.files[i].fields.artist.clone(),
+                    app.files[i].fields.album_artist.clone(),
                     app.files[i].fields.title.clone(),
                     app.files[i].fields.album.clone(),
                     app.files[i].fields.year.clone(),
