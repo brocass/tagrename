@@ -875,3 +875,18 @@
   exact reported scenario: editor open, list shifts, save follows the
   edited file and does not leak the tag to the shifted-in row.
 - Binary installed, tarball repackaged, Windows sources synced.
+
+## Round: edits while a save streams queue up and apply in order (2026-12-07)
+
+- Follow-up to the stale-index fix: the user had also seen edits made
+  while a save was streaming replace the tags of the tracks being
+  saved - same stale-index mechanism, now eliminated by path-targeted
+  writes. But a second save while one ran was refused outright
+  ("Still saving the previous changes...").
+- start_save now queues the batch (PendingSave queue) instead of
+  refusing; poll_saving starts the next queued batch when the running
+  one finishes (in order, skipping empty batches so the queue cannot
+  stall). The status line says what is queued.
+- 78 tests pass (new: two saves started back-to-back - the first runs,
+  the second queues, both land on their own files); binary installed,
+  tarball repackaged, Windows sources synced.

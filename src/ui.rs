@@ -400,6 +400,13 @@ pub struct Saving {
     rx: std::sync::mpsc::Receiver<SaveEvent>,
 }
 
+/// A save waiting its turn while another batch writes.
+struct PendingSave {
+    label: String,
+    jobs: Vec<SaveJob>,
+    done: Box<dyn Fn(usize) -> String + Send>,
+}
+
 /// The rows Open shows for one folder. `include_subfolders` is the Search
 /// Subfolders tick box: when it is off, only music files sitting directly in
 /// this folder are listed — a parent/artist folder with no direct songs
@@ -863,6 +870,8 @@ pub struct App {
 
     /// Tag writes running in the background, if any.
     pub saving: Option<Saving>,
+    /// Save batches waiting while another writes; applied in order.
+    pending_saves: std::collections::VecDeque<PendingSave>,
 
     /// A folder expansion running in the background, if any.
     pub expanding: Option<Expanding>,
@@ -1037,6 +1046,7 @@ impl App {
             dlg,
             loading: None,
             saving: None,
+            pending_saves: std::collections::VecDeque::new(),
             expanding: None,
             bar_h: crate::ui_tabs::DEFAULT_BAR_H,
             children_cache: HashMap::new(),
@@ -1601,8 +1611,17 @@ impl App {
         jobs: Vec<SaveJob>,
         done: impl Fn(usize) -> String + Send + 'static,
     ) {
+        let name: String = label.into();
         if self.saving.is_some() {
-            self.say("Still saving the previous changes...");
+            // Writes are serialized; a second batch queues and starts
+            // when the running one finishes, so editing while a save
+            // streams just works (in order, by path).
+            self.say(format!("Queued: {name} starts when the current save finishes."));
+            self.pending_saves.push_back(PendingSave {
+                label: name,
+                jobs,
+                done: Box::new(done),
+            });
             return;
         }
         if jobs.is_empty() {
@@ -1659,11 +1678,18 @@ impl App {
                 }
             }
         });
-        self.saving = Some(Saving { label: label.into(), rx });
+        self.saving = Some(Saving { label: name, rx });
     }
 
     /// Apply finished background tag writes (called every frame).
     pub fn poll_saving(&mut self) {
+        // Idle? Start queued batches (skipping any that have no work).
+        while self.saving.is_none() {
+            match self.pending_saves.pop_front() {
+                Some(next) => self.start_save(next.label, next.jobs, move |n| (next.done)(n)),
+                None => break,
+            }
+        }
         let Some(mut saving) = self.saving.take() else { return };
         loop {
             match saving.rx.try_recv() {
@@ -1726,6 +1752,16 @@ impl App {
                             self.show_flat_rows();
                         } else {
                             self.rebuild_rows_from_folder();
+                        }
+                    }
+                    // The next queued batch starts now (in order; empty
+                    // batches are skipped, so the queue cannot stall).
+                    while self.saving.is_none() {
+                        match self.pending_saves.pop_front() {
+                            Some(next) => {
+                                self.start_save(next.label, next.jobs, move |n| (next.done)(n))
+                            }
+                            None => break,
                         }
                     }
                     return;
@@ -3789,6 +3825,55 @@ mod tests {
         assert_eq!(a_check.fields.genre, "Techno", "Artist A's tag untouched");
         let b_check = super::data::read_file(&b_path).unwrap();
         assert_eq!(b_check.fields.genre, "House");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save started while another is writing queues up and applies
+    /// afterwards, in order - editing while a save streams works, and
+    /// each write still lands on its own file.
+    #[test]
+    fn second_save_queues_and_applies_in_order() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_save_queue_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let album = root.join("Artist/Album [2019]");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01 - a.wav"), silent_wav(1)).unwrap();
+        std::fs::write(album.join("02 - b.wav"), silent_wav(1)).unwrap();
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.load_folder(&album);
+        settle(&mut app);
+        let a_i = app.files.iter().position(|f| f.name.starts_with("01")).unwrap();
+        let b_i = app.files.iter().position(|f| f.name.starts_with("02")).unwrap();
+        let a_path = app.files[a_i].path.clone();
+        let b_path = app.files[b_i].path.clone();
+
+        let save_job = |app: &super::App, i: usize, path: &std::path::Path, genre: &str| super::SaveJob {
+            index: i,
+            path: path.to_path_buf(),
+            keep_cover: false,
+            ops: vec![super::FileWrite::SaveFields {
+                fields: {
+                    let mut f = app.files[i].fields.clone();
+                    f.set(crate::data::Field::Genre, genre);
+                    f
+                },
+                checked: vec![crate::data::Field::Genre],
+            }],
+        };
+        // Start the first save, then immediately the second: queued.
+        app.start_save("Saving a...".to_string(), vec![save_job(&app, a_i, &a_path, "Techno")], |_| "Saved a.".to_string());
+        app.start_save("Saving b...".to_string(), vec![save_job(&app, b_i, &b_path, "House")], |_| "Saved b.".to_string());
+        assert!(app.saving.is_some(), "the first save runs");
+        assert_eq!(app.pending_saves.len(), 1, "the second save queued");
+        settle_save(&mut app);
+        assert!(app.pending_saves.is_empty(), "the queue drains");
+        let a = super::data::read_file(&a_path).unwrap();
+        let b = super::data::read_file(&b_path).unwrap();
+        assert_eq!(a.fields.genre, "Techno");
+        assert_eq!(b.fields.genre, "House");
         let _ = std::fs::remove_dir_all(&root);
     }
 
