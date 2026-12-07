@@ -671,3 +671,18 @@
   the Filter by dropdown and View > Columns menu.
 - 68 tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: Album Artist column alignment fix (2026-12-06)
+
+- Reported: after adding the Album Artist column, every column showed the
+  next column's value (Track # showed years, Genre showed track numbers,
+  Album Artist showed the subfolder count) and the track rows lost their
+  album artist. The row renderer's cells array had the album artist
+  inserted at position 1 while the column ids stayed in place - the whole
+  row was off by one from the Album Artist column onward.
+- Fix: the cells array is now strictly in COLS id order (album artist
+  last, id 13), so every column shows its own value. Folder rows
+  aggregate the album artists of their tracks (join_limited, like the
+  Artist column) instead of showing nothing.
+- 68 tests pass; binary reinstalled, tarball repackaged, Windows sources
+  synced.

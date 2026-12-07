@@ -618,6 +618,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     let mut size = 0u64;
     let mut bitrate_sum = 0u64;
     let mut artists = BTreeSet::new();
+    let mut album_artists = BTreeSet::new();
     let mut albums = BTreeSet::new();
     let mut years = BTreeSet::new();
     let mut genres = BTreeSet::new();
@@ -645,6 +646,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
             duration += f.duration_secs;
             bitrate_sum += u64::from(f.bitrate_kbps);
             if !f.fields.artist.is_empty() { artists.insert(f.fields.artist); }
+            if !f.fields.album_artist.is_empty() { album_artists.insert(f.fields.album_artist); }
             if !f.fields.album.is_empty() { albums.insert(f.fields.album); }
             if !f.fields.year.is_empty() { years.insert(f.fields.year); }
             if !f.fields.genre.is_empty() { genres.insert(f.fields.genre); }
@@ -658,6 +660,7 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     let mut fields = TagFields::default();
     if count > 0 {
         fields.artist = join_limited(&artists);
+        fields.album_artist = join_limited(&album_artists);
         fields.album = join_limited(&albums);
         fields.year = join_limited(&years);
         fields.genre = join_limited(&genres);

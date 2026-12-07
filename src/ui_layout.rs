@@ -1238,9 +1238,11 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                     app.files[i].sample_rate.to_string()
                 };
                 let cells: [String; 14] = [
+                    // In COLS id order: File Name, Artist, Title, Album,
+                    // Year, Track #, Genre, Tag Version, Time, Bitrate,
+                    // Size, Hz, Subfolders, Album Artist.
                     name,
                     app.files[i].fields.artist.clone(),
-                    app.files[i].fields.album_artist.clone(),
                     app.files[i].fields.title.clone(),
                     app.files[i].fields.album.clone(),
                     app.files[i].fields.year.clone(),
@@ -1262,6 +1264,7 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                     } else {
                         String::new()
                     },
+                    app.files[i].fields.album_artist.clone(),
                 ];
                 let bg = if focused {
                     c_selected()
