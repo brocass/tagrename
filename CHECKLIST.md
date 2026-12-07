@@ -634,3 +634,19 @@
 - Tests: settle() and the expansion tests wait via poll_expanding. 67
   tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: expanded children hug their parent in sorted views (2026-12-07)
+
+- Reported: folders "not expanding" when the list was sorted by Subfolders
+  (descending). The expansion actually ran - the rebuild then re-sorted
+  the rows and the new album rows (subfolder count 0) landed at the bottom
+  of the list, away from their parent folder.
+- visible_rows now keeps expanded folders' children directly beneath the
+  parent row after a sort (hug_expanded_children: a depth-first pass over
+  the sorted rows emitting each expanded folder's stored children right
+  after it). The sort still decides the folder order; expanding one
+  folder does not disturb the rest of the list.
+- Test: sorted_view_keeps_expanded_children_next_to_their_folder sorts by
+  Subfolders descending, expands an album, and asserts the artist, album
+  and file rows stay adjacent in order. 68 tests pass; binary reinstalled,
+  tarball repackaged, Windows sources synced.

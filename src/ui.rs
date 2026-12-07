@@ -1576,7 +1576,69 @@ impl App {
                 rows.sort_by_cached_key(|a| std::cmp::Reverse(key(&self.files[*a])));
             }
         }
+        self.hug_expanded_children(&mut rows);
         rows
+    }
+
+    /// Keeps an expanded folder's children directly beneath it in the
+    /// visible order. A column sort (e.g. by subfolder count) otherwise
+    /// scatters them across the list, which reads as "the folder did not
+    /// expand". The sort still decides the folder order; this only pulls
+    /// each expanded folder's subtree next to it.
+    fn hug_expanded_children(&self, rows: &mut Vec<usize>) {
+        if self.expanded_rows.is_empty() {
+            return;
+        }
+        let position: std::collections::HashMap<&PathBuf, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (&self.files[r].path, i))
+            .collect();
+        let mut used = vec![false; rows.len()];
+        let mut out: Vec<usize> = Vec::with_capacity(rows.len());
+
+        // Depth-first walk over the sorted rows, emitting an expanded
+        // folder's children (in their stored order) right after it.
+        fn emit(
+            rows: &[usize],
+            files: &[crate::data::MusicFile],
+            expanded: &HashMap<PathBuf, Vec<MusicFile>>,
+            position: &std::collections::HashMap<&PathBuf, usize>,
+            used: &mut [bool],
+            out: &mut Vec<usize>,
+            start: usize,
+        ) {
+            let mut stack = vec![start];
+            while let Some(idx) = stack.pop() {
+                if used[idx] {
+                    continue;
+                }
+                used[idx] = true;
+                out.push(rows[idx]);
+                let f = &files[rows[idx]];
+                if f.is_dir {
+                    if let Some(children) = expanded.get(&f.path) {
+                        let mut child_rows: Vec<usize> = children
+                            .iter()
+                            .filter_map(|c| position.get(&c.path).copied())
+                            .filter(|&p| !used[p])
+                            .collect();
+                        child_rows.reverse(); // stack pops in stored order
+                        for cr in child_rows {
+                            stack.push(cr);
+                        }
+                    }
+                }
+            }
+        }
+
+        for start in 0..rows.len() {
+            if used[start] {
+                continue;
+            }
+            emit(rows, &self.files, &self.expanded_rows, &position, &mut used, &mut out, start);
+        }
+        *rows = out;
     }
 
     pub fn total_time(&self, only_checked: bool) -> String {
@@ -3137,6 +3199,125 @@ mod tests {
 
         app.jump_tree_letter('a');
         assert_eq!(app.tree_selected.as_deref(), Some(root.join("Alpha").as_path()), "type-ahead wraps");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod hug_tests {
+    use super::*;
+    use crate::data::Field;
+
+    fn silent_wav(secs: u32) -> Vec<u8> {
+        let samples = 44_100 * secs;
+        let data_len = samples * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&88_200u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(out.len() + data_len as usize, 0);
+        out
+    }
+
+    /// Sorting by subfolder count (descending) put expanded album rows at
+    /// the bottom, away from their parent folder - reading as "the folder
+    /// did not expand". The expanded children must stay adjacent to the
+    /// parent row.
+    #[test]
+    fn sorted_view_keeps_expanded_children_next_to_their_folder() {
+        let root = std::env::temp_dir().join("tagrename-hug-test");
+        let album_a = root.join("Artist").join("Album A");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&album_a).unwrap();
+        std::fs::create_dir_all(root.join("Artist").join("Album B")).unwrap();
+        for (dir, name) in [
+            (&album_a, "1 - One.wav"),
+            (&album_a, "2 - Two.wav"),
+            (&root.join("Artist").join("Album B"), "3 - Three.wav"),
+        ] {
+            std::fs::write(dir.join(name), silent_wav(1)).unwrap();
+        }
+
+        let mut app = App::new();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        let mut guard = 0;
+        while app.loading.is_some() || app.expanding.is_some() {
+            app.poll_loading();
+            app.poll_expanding();
+            app.poll_saving();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "scan did not settle");
+        }
+        // Expand the artist row first: the album rows only exist after
+        // the artist folder is expanded.
+        app.toggle_row_expand(0);
+        guard = 0;
+        while app.expanding.is_some() {
+            app.poll_expanding();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "artist expansion did not settle");
+        }
+
+        // Sort by subfolder count, descending - the artist row has 2, the
+        // album rows 0.
+        app.sort = Some((SortColumn::Subfolders, false));
+        let order_before: Vec<String> = app
+            .visible_rows()
+            .iter()
+            .map(|&i| app.files[i].name.clone())
+            .collect();
+        assert_eq!(
+            order_before.first().map(|n| n.starts_with("Artist")),
+            Some(true),
+            "the artist row sorts first with 2 subfolders: {:?}",
+            order_before
+        );
+
+        // Expand Album A (asynchronously) and re-render.
+        let album_row = app
+            .files
+            .iter()
+            .position(|f| f.is_dir && f.path == album_a)
+            .unwrap();
+        app.toggle_row_expand(album_row);
+        guard = 0;
+        while app.expanding.is_some() {
+            app.poll_expanding();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            guard += 1;
+            assert!(guard < 10000, "expansion did not settle");
+        }
+
+        let order: Vec<String> = app
+            .visible_rows()
+            .iter()
+            .map(|&i| app.files[i].name.clone())
+            .collect();
+        // Artist row first (2 subfolders), then Album A and its files
+        // right beneath it, then Album B - NOT the two files at the
+        // bottom of the list.
+        assert_eq!(
+            order,
+            vec![
+                "Artist".to_string(),
+                "Album A".to_string(),
+                "1 - One.wav".to_string(),
+                "2 - Two.wav".to_string(),
+                "Album B".to_string(),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
