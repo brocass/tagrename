@@ -686,3 +686,25 @@
   Artist column) instead of showing nothing.
 - 68 tests pass; binary reinstalled, tarball repackaged, Windows sources
   synced.
+
+## Round: folder rows show common tags (the original's folder view) (2026-12-07)
+
+- Requested with a screenshot of the original: folder rows display a
+  field's value only when EVERY track beneath them shares it - an artist
+  whose albums all carry the same genre shows that genre at the artist
+  level; differing values leave the field blank. Tag:Rename previously
+  showed "value1, value2…" join_limited lists.
+- read_folder_row now aggregates with common-value semantics per field
+  (artist, album_artist, album, year, genre): values noted into a
+  common/uniform map, uniform fields written, differing fields blank.
+- The expansion worker re-aggregates the expanded folder's own row from
+  its children (data::aggregate_folder_row, reusable), so expanding an
+  artist whose albums agree fills the artist-level values. A child folder
+  row with a blank field (its own tracks disagreed) makes the parent's
+  field blank too.
+- Post-save refreshes propagate upward: after an album's FolderRow event,
+  the parent (artist) row is re-aggregated from the in-memory children
+  when expanded.
+- Tests: uniform genres show at the folder level; differing genres blank;
+  (join_limited kept for the tag-kind column). 70 tests pass; binary
+  reinstalled, tarball repackaged, Windows sources synced.

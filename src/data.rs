@@ -595,6 +595,105 @@ impl MusicFile {
     }
 }
 
+/// Build a folder row from its direct child rows (folder rows and file
+/// rows). A field shows a value only when every child agrees on it - a
+/// child folder row with a blank field (its own tracks disagreed) makes
+/// the parent's field blank too. Counts and sums come from the direct
+/// audio files.
+fn join_limited(set: &std::collections::BTreeSet<String>) -> String {
+    set.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+        + if set.len() > 2 { "…" } else { "" }
+}
+
+pub fn aggregate_folder_row(folder: &Path, children: &[MusicFile]) -> Option<MusicFile> {
+    let name = folder.file_name()?.to_string_lossy().into_owned();
+    let mut common: std::collections::HashMap<&'static str, String> = Default::default();
+    let mut uniform: std::collections::HashMap<&'static str, bool> = Default::default();
+    for key in ["artist", "album_artist", "album", "year", "genre"] {
+        uniform.insert(key, true);
+    }
+    let note = |common: &mut std::collections::HashMap<&'static str, String>,
+                uniform: &mut std::collections::HashMap<&'static str, bool>,
+                key: &'static str,
+                value: &str,
+                is_folder_with_tracks: bool| {
+        if value.is_empty() {
+            // A child folder row with tracks and a blank field means that
+            // folder's tracks disagreed: the parent cannot be uniform.
+            if is_folder_with_tracks {
+                uniform.insert(key, false);
+            }
+            return;
+        }
+        match common.get(key) {
+            Some(existing) if existing == value => {}
+            Some(_) => {
+                uniform.insert(key, false);
+            }
+            None => {
+                common.insert(key, value.to_string());
+            }
+        }
+    };
+    let mut count = 0usize;
+    let mut subfolders = 0u32;
+    let mut duration = 0.0f64;
+    let mut size = 0u64;
+    let mut bitrate_sum = 0u64;
+    let mut kinds = std::collections::BTreeSet::new();
+    for c in children {
+        let is_folder_with_tracks = c.is_dir && !c.fields.track.is_empty();
+        if c.is_dir {
+            subfolders += 1;
+        } else {
+            count += 1;
+            duration += c.duration_secs;
+            size += c.size_bytes;
+            bitrate_sum += u64::from(c.bitrate_kbps);
+        }
+        note(&mut common, &mut uniform, "artist", &c.fields.artist, is_folder_with_tracks);
+        note(&mut common, &mut uniform, "album_artist", &c.fields.album_artist, is_folder_with_tracks);
+        note(&mut common, &mut uniform, "album", &c.fields.album, is_folder_with_tracks);
+        note(&mut common, &mut uniform, "year", &c.fields.year, is_folder_with_tracks);
+        note(&mut common, &mut uniform, "genre", &c.fields.genre, is_folder_with_tracks);
+        if !c.tag_kind.is_empty() { kinds.insert(c.tag_kind.clone()); }
+    }
+    let mut fields = TagFields::default();
+    if count > 0 || subfolders > 0 {
+        for (key, value) in &common {
+            if *uniform.get(key).unwrap_or(&false) {
+                match key.to_string().as_str() {
+                    "artist" => fields.artist = value.clone(),
+                    "album_artist" => fields.album_artist = value.clone(),
+                    "album" => fields.album = value.clone(),
+                    "year" => fields.year = value.clone(),
+                    "genre" => fields.genre = value.clone(),
+                    _ => {}
+                }
+            }
+        }
+        fields.track = if count > 0 { count.to_string() } else { String::new() };
+    }
+    Some(MusicFile {
+        path: folder.to_path_buf(),
+        name,
+        is_dir: true,
+        tag_kind: if kinds.is_empty() { "Folder".into() } else { join_limited(&kinds) },
+        has_cover: false,
+        fields,
+        duration_secs: duration,
+        bitrate_kbps: if count == 0 { 0 } else { (bitrate_sum / count as u64) as u32 },
+        sample_rate: 0,
+        channels: 0,
+        bit_depth: None,
+        size_bytes: size,
+        modified_secs: 0,
+        is_vbr: false,
+        subfolder_count: subfolders,
+        cover: None,
+    })
+}
+
 pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     use std::collections::BTreeSet;
 
@@ -617,12 +716,33 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
     let mut duration = 0.0f64;
     let mut size = 0u64;
     let mut bitrate_sum = 0u64;
-    let mut artists = BTreeSet::new();
-    let mut album_artists = BTreeSet::new();
-    let mut albums = BTreeSet::new();
-    let mut years = BTreeSet::new();
-    let mut genres = BTreeSet::new();
+    // Folder rows show a field's value only when every audio file in the
+    // folder agrees on it (the original's behaviour: an artist row whose
+    // albums all carry the same genre shows that genre at the top level;
+    // differing values leave the field blank).
+    let mut common: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut uniform: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for key in ["artist", "album_artist", "album", "year", "genre"] {
+        uniform.insert(key, true);
+    }
     let mut kinds = BTreeSet::new();
+    let note_field = |common: &mut std::collections::HashMap<&'static str, String>,
+                      uniform: &mut std::collections::HashMap<&'static str, bool>,
+                      key: &'static str,
+                      value: &str| {
+        if value.is_empty() {
+            return;
+        }
+        match common.get(key) {
+            Some(existing) if existing == value => {}
+            Some(_) => {
+                uniform.insert(key, false);
+            }
+            None => {
+                common.insert(key, value.to_string());
+            }
+        }
+    };
     if let Ok(rd) = std::fs::read_dir(path) {
         for entry in rd.flatten().take(400) {
             let p = entry.path();
@@ -645,25 +765,31 @@ pub fn read_folder_row(path: &Path) -> Option<MusicFile> {
             count += 1;
             duration += f.duration_secs;
             bitrate_sum += u64::from(f.bitrate_kbps);
-            if !f.fields.artist.is_empty() { artists.insert(f.fields.artist); }
-            if !f.fields.album_artist.is_empty() { album_artists.insert(f.fields.album_artist); }
-            if !f.fields.album.is_empty() { albums.insert(f.fields.album); }
-            if !f.fields.year.is_empty() { years.insert(f.fields.year); }
-            if !f.fields.genre.is_empty() { genres.insert(f.fields.genre); }
+            note_field(&mut common, &mut uniform, "artist", &f.fields.artist);
+            note_field(&mut common, &mut uniform, "album_artist", &f.fields.album_artist);
+            note_field(&mut common, &mut uniform, "album", &f.fields.album);
+            note_field(&mut common, &mut uniform, "year", &f.fields.year);
+            note_field(&mut common, &mut uniform, "genre", &f.fields.genre);
             if !f.tag_kind.is_empty() { kinds.insert(f.tag_kind); }
         }
     }
-    fn join_limited(set: &BTreeSet<String>) -> String {
-        set.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
-            + if set.len() > 2 { "…" } else { "" }
-    }
     let mut fields = TagFields::default();
     if count > 0 {
-        fields.artist = join_limited(&artists);
-        fields.album_artist = join_limited(&album_artists);
-        fields.album = join_limited(&albums);
-        fields.year = join_limited(&years);
-        fields.genre = join_limited(&genres);
+        // A field shows its value only when every file in the folder
+        // agrees on it; differing values leave it blank (the original's
+        // folder view).
+        for (key, value) in &common {
+            if *uniform.get(key).unwrap_or(&false) {
+                match key {
+                    &"artist" => fields.artist = value.clone(),
+                    &"album_artist" => fields.album_artist = value.clone(),
+                    &"album" => fields.album = value.clone(),
+                    &"year" => fields.year = value.clone(),
+                    &"genre" => fields.genre = value.clone(),
+                    _ => {}
+                }
+            }
+        }
         fields.track = count.to_string();
     }
     Some(MusicFile {
@@ -2617,5 +2743,85 @@ mod scan_repro {
             println!("sub rows: {}", rows.len());
         });
         println!("scan finished in {:?} (ok={})", start.elapsed(), result.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod folder_aggregate_tests {
+    use super::*;
+
+    fn wav(secs: u32) -> Vec<u8> {
+        let samples = 44_100 * secs;
+        let data_len = samples * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&88_200u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(out.len() + data_len as usize, 0);
+        out
+    }
+
+    fn syncsafe(n: u32) -> [u8; 4] {
+        [(n >> 21) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]
+    }
+
+    fn tcon_frame(genre: &str) -> Vec<u8> {
+        let mut body = vec![0x03u8];
+        body.extend_from_slice(genre.as_bytes());
+        let mut frame = b"TCON".to_vec();
+        frame.extend_from_slice(&syncsafe(body.len() as u32));
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn make_tree(tag: &str, genres: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tagrename-folder-aggregate-{}", tag));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (i, genre) in genres.iter().enumerate() {
+            let name = format!("{} - Track {}.mp3", i + 1, i + 1);
+            let path = root.join(name);
+            let mut frames = tcon_frame(genre);
+            let tbody = vec![0x03u8];
+            frames.extend_from_slice(b"TRCK");
+            frames.extend_from_slice(&syncsafe(tbody.len() as u32));
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(&tbody);
+            let mut bytes = b"ID3\x04\x00\x00".to_vec();
+            bytes.extend_from_slice(&syncsafe(frames.len() as u32));
+            bytes.extend_from_slice(&frames);
+            for _ in 0..400 {
+                bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+                bytes.extend_from_slice(&[0u8; 413]);
+            }
+            std::fs::write(&path, bytes).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn folder_row_shows_genre_only_when_all_tracks_agree() {
+        let root = make_tree("uniform", &["Techno", "Techno", "Techno"]);
+        let row = read_folder_row(&root).unwrap();
+        assert_eq!(row.fields.genre, "Techno", "uniform genres show at the folder level");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_row_blanks_genre_when_tracks_differ() {
+        let root = make_tree("differing", &["Techno", "House", "Techno"]);
+        let row = read_folder_row(&root).unwrap();
+        assert_eq!(row.fields.genre, "", "differing genres leave the field blank");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -325,7 +325,7 @@ pub enum LoadEvent {
 /// many subfolders, so it must not run on the UI thread.
 pub struct Expanding {
     pub folder: PathBuf,
-    rx: std::sync::mpsc::Receiver<Vec<MusicFile>>,
+    rx: std::sync::mpsc::Receiver<(Vec<MusicFile>, Option<MusicFile>)>,
 }
 
 /// A background folder scan running in the background (the person's library holds
@@ -1031,7 +1031,11 @@ impl App {
         let folder = path.clone();
         std::thread::spawn(move || {
             let children = read_child_rows(&folder);
-            let _ = tx.send(children);
+            // The expanded folder's own row re-aggregates from its
+            // children, so an artist whose albums share a genre shows it
+            // at the artist level (the original's folder view).
+            let folder_row = data::aggregate_folder_row(&folder, &children);
+            let _ = tx.send((children, folder_row));
         });
         self.expanding = Some(Expanding { folder: path, rx });
     }
@@ -1040,9 +1044,18 @@ impl App {
     pub fn poll_expanding(&mut self) {
         let Some(mut exp) = self.expanding.take() else { return };
         match exp.rx.try_recv() {
-            Ok(children) => {
+            Ok((children, folder_row)) => {
                 self.expanded_rows.insert(exp.folder.clone(), children);
                 self.rebuild_rows_from_folder();
+                if let Some(row) = folder_row {
+                    if let Some(i) = self
+                        .files
+                        .iter()
+                        .position(|f| f.is_dir && f.path == row.path)
+                    {
+                        self.files[i] = row;
+                    }
+                }
                 // The worker drops its sender after the one event; the
                 // expansion is complete.
                 self.expanding = None;
@@ -1355,7 +1368,33 @@ impl App {
                         .iter()
                         .position(|f| f.is_dir && f.path == row.path)
                     {
-                        self.files[i] = row;
+                        self.files[i] = row.clone();
+                        // The parent (artist) row aggregates its albums;
+                        // refresh it too when it is expanded, so a save
+                        // under one album updates the artist-level values.
+                        if let Some(parent) = row.path.parent().map(|p| p.to_path_buf()) {
+                            if self.expanded_rows.contains_key(&parent) {
+                                let child_rows: Vec<MusicFile> = self
+                                    .files
+                                    .iter()
+                                    .filter(|f| {
+                                        f.path.parent().map(|p| p == parent).unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if let Some(prow) =
+                                    data::aggregate_folder_row(&parent, &child_rows)
+                                {
+                                    if let Some(pi) = self
+                                        .files
+                                        .iter()
+                                        .position(|f| f.is_dir && f.path == prow.path)
+                                    {
+                                        self.files[pi] = prow;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(SaveEvent::Say(msg)) => self.say(msg),
