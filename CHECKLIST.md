@@ -929,3 +929,26 @@
   empty filtered list no longer looks like a mystery.
 - 79 tests pass; binary built (installed on app close); tarball
   repackaged, Windows sources synced.
+
+## Round: editor shows the file path; the gather no longer touches the list (2026-12-07)
+
+- Requested: the tag editor's File box shows only the file name; the
+  full path is handy for knowing where the track is.
+- The File box now shows the full path in single-file mode; multi and
+  gathered selections show their common folder with the file count
+  ("…/Tides [2013] — 11 files"). The window title keeps the file name.
+- Also completed the gather redesign this round started: Edit Selected
+  Tags on a ticked folder now passes the gathered files to the editor
+  as direct targets (TagEditor::open_gathered) and never appends them
+  to the visible list - the duplication the user reproduced (expanding
+  Tides, opening the editor on the folder) is gone by construction.
+  apply_result reads the current fields of gathered files from disk;
+  gathered sessions hide Save and Prev/Next (per-list navigation does
+  not apply) and Remove Tag removes the tags of every gathered file.
+  The close-time cleanup machinery (gathered_paths) was removed with
+  it. (A too-wide cleanup cut briefly removed a large block of ui.rs;
+  restored from git and re-applied surgically.)
+- 79 tests pass (gather test rewritten: the list gains nothing, the
+  folder tick is consumed, and a later session targets only its own
+  folder's files); binary installed, tarball repackaged, Windows
+  sources synced.

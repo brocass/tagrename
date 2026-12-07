@@ -39,6 +39,10 @@ pub struct TagEditor {
     /// follow these, not the indices, so a list rebuild while the
     /// editor is open cannot send a write to the wrong file.
     pub paths: Vec<std::path::PathBuf>,
+    /// True when the editor was opened on gathered folder contents
+    /// (Edit Selected Tags on a ticked folder): the targets are not rows
+    /// in the visible list, and per-file navigation does not apply.
+    pub gathered: bool,
     pub values: crate::data::TagFields,
     /// The fields the file had when the editor opened. Without the
     /// original's per-field tick boxes, Save writes exactly the fields
@@ -130,6 +134,7 @@ impl TagEditor {
             multi,
             indices,
             paths,
+            gathered: false,
             original: values.clone(),
             values,
             tab: 0,
@@ -159,6 +164,34 @@ impl TagEditor {
             .filter_map(|i| app.files.get(*i).map(|f| f.path.clone()))
             .collect();
         ed
+    }
+
+    /// The editor over files gathered from ticked folder rows: the
+    /// targets are the files themselves, never rows in the visible
+    /// list — appending them used to duplicate every album in the list
+    /// and leave ticked leftovers behind.
+    pub fn open_gathered(app: &mut App, rows: Vec<crate::data::MusicFile>) -> Self {
+        let paths: Vec<std::path::PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
+        let values = rows.first().map(|r| r.fields.clone()).unwrap_or_default();
+        let cover_original = rows.first().and_then(|r| r.cover.clone());
+        TagEditor {
+            multi: true,
+            indices: Vec::new(),
+            paths,
+            gathered: true,
+            original: values.clone(),
+            values,
+            tab: 0,
+            cover_staged: cover_original.clone(),
+            cover_original,
+            cover_removed: false,
+            enabled: Vec::new(),
+            art_enabled: false,
+            full: false,
+            win_gen: next_win_gen(),
+            pos: None,
+            slack: egui::vec2(20.0, 5.0),
+        }
     }
 
     pub fn file_name(&self, app: &App) -> String {
@@ -376,7 +409,7 @@ fn field_row(
 /// close — the cross "did nothing".)
 pub fn show(ctx: &egui::Context, app: &mut App, ed: &mut TagEditor) -> bool {
     let title = if ed.multi {
-        format!("Tag Editor [{} File(s)]", ed.indices.len())
+        format!("Tag Editor [{} File(s)]", ed.paths.len())
     } else {
         format!("Tag Editor [{}]", ed.file_name(app))
     };
@@ -603,23 +636,36 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
     let bottom = below.bottom();
     ui.horizontal(|ui| {
         ui.label(if ed.multi { "Files:" } else { "File:" });
-        if ed.multi {
-            let mut name = format!("{} files selected", ed.indices.len());
-            ui.add_enabled(
-                false,
-                egui::TextEdit::singleline(&mut name).desired_width(ui.available_width()),
-            );
+        // The full path, so the track's location is visible at a glance;
+        // multi selections show their common folder when they have one.
+        let mut identity = if ed.multi {
+            let parents: Vec<&std::path::Path> =
+                ed.paths.iter().filter_map(|p| p.parent()).collect();
+            match parents.first() {
+                Some(first) if parents.iter().all(|p| *p == *first) => format!(
+                    "{} — {} file{}",
+                    first.display(),
+                    ed.paths.len(),
+                    if ed.paths.len() == 1 { "" } else { "s" }
+                ),
+                _ => format!("{} files selected", ed.paths.len()),
+            }
+        } else if let Some(i) = app.focused {
+            app.files
+                .get(i)
+                .map(|f| f.path.display().to_string())
+                .unwrap_or_default()
         } else {
-            let mut name = ed.file_name(app);
-            ui.add(
-                egui::TextEdit::singleline(&mut name)
-                    .interactive(false)
-                    // Bounded: on the editor window's first frame
-                    // available_width can be huge, which used to blow the
-                    // window up past the screen.
-                    .desired_width(ui.available_width()),
-            );
-        }
+            String::new()
+        };
+        ui.add(
+            egui::TextEdit::singleline(&mut identity)
+                .interactive(false)
+                // Bounded: on the editor window's first frame
+                // available_width can be huge, which used to blow the
+                // window up past the screen.
+                .desired_width(ui.available_width()),
+        );
     });
     // File details live in the caption now, so the compact dialog can
     // show every field without a separate read-only row.
@@ -989,12 +1035,32 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
         }
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             let busy = app.saving.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Save and Next")).clicked() {
+            // Save and Prev/Next step through the list's rows; a
+            // gathered set is not rows in the list, so they are hidden.
+            if !ed.gathered
+                && ui.add_enabled(!busy, egui::Button::new("Save and Next")).clicked()
+            {
                 save_current(app, ed);
                 move_focus(app, ed, 1);
             }
             if ui.button("Remove Tag").clicked() {
-                if let Some(i) = app.focused {
+                if ed.gathered {
+                    let jobs: Vec<SaveJob> = ed
+                        .paths
+                        .iter()
+                        .map(|path| SaveJob {
+                            index: usize::MAX,
+                            path: path.clone(),
+                            keep_cover: false,
+                            ops: vec![FileWrite::RemoveTags],
+                        })
+                        .collect();
+                    app.start_save(
+                        format!("Removing {} tag(s)...", jobs.len()),
+                        jobs,
+                        |_done| "Tags removed.".to_string(),
+                    );
+                } else if let Some(i) = app.focused {
                     let path = app.files[i].path.clone();
                     app.start_save(
                         "Removing the tag...".to_string(),
@@ -1015,7 +1081,9 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
                 save_current(app, ed);
                 *keep = false;
             }
-            if ui.add_enabled(!busy, egui::Button::new("Save and Prev")).clicked() {
+            if !ed.gathered
+                && ui.add_enabled(!busy, egui::Button::new("Save and Prev")).clicked()
+            {
                 save_current(app, ed);
                 move_focus(app, ed, -1);
             }
@@ -1316,10 +1384,15 @@ pub fn apply_result(app: &mut App, result: EditorResult) {
     };
     let mut jobs: Vec<SaveJob> = Vec::new();
     for path in &paths {
-        let Some(i) = app.files.iter().position(|f| &f.path == path) else {
-            continue;
+        // Gathered sessions target files that are not rows in the
+        // visible list: their current fields come from the file itself.
+        let (i, f) = match app.files.iter().position(|f| &f.path == path) {
+            Some(i) => (i, app.files[i].clone()),
+            None => match crate::data::read_file(path) {
+                Some(f) => (usize::MAX, f),
+                None => continue,
+            },
         };
-        let f = app.files[i].clone();
         let mut new_fields = f.fields.clone();
         for (field, value) in &result.values {
             new_fields.set(*field, value);

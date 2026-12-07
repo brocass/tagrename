@@ -872,10 +872,6 @@ pub struct App {
     pub saving: Option<Saving>,
     /// Save batches waiting while another writes; applied in order.
     pending_saves: std::collections::VecDeque<PendingSave>,
-    /// Paths of rows appended by the folder-tick gather (Edit Selected
-    /// Tags on a ticked folder): removed when the editor closes, so they
-    /// cannot linger ticked and slip into a later edit.
-    gathered_paths: std::collections::HashSet<PathBuf>,
 
     /// A folder expansion running in the background, if any.
     pub expanding: Option<Expanding>,
@@ -916,7 +912,9 @@ impl App {
             .filter(|i| self.files[*i].is_dir)
             .map(|i| self.files[i].path.clone())
             .collect();
-        if !dirs.is_empty() {
+        let gathered: Vec<MusicFile> = if dirs.is_empty() {
+            Vec::new()
+        } else {
             let mut gathered: Vec<MusicFile> = Vec::new();
             for dir in &dirs {
                 for entry in walkdir::WalkDir::new(dir)
@@ -932,28 +930,24 @@ impl App {
                     }
                 }
             }
-            if !gathered.is_empty() {
-                for i in 0..self.checked.len() {
-                    if self.files[i].is_dir {
-                        self.checked[i] = false;
-                    }
+            // The folder tick is consumed: the editor now holds its
+            // files directly, and the visible list is left alone
+            // (appending the gather duplicated every album in the list).
+            for i in 0..self.checked.len() {
+                if self.files[i].is_dir {
+                    self.checked[i] = false;
                 }
-                let first = self.files.len();
-                self.files.extend(gathered);
-                self.checked.extend(std::iter::repeat(true).take(self.files.len() - first));
-                self.gathered_paths = self.files[first..].iter().map(|f| f.path.clone()).collect();
-                self.focused = Some(first);
-                self.selection_anchor = Some(first);
-                self.say(format!(
-                    "Multi File Tag Editor: {} file(s) from {} folder(s).",
-                    self.files.len() - first,
-                    dirs.len()
-                ));
-            } else {
+            }
+            if gathered.is_empty() {
                 self.warn("The selected folder(s) contain no music files.");
             }
-        }
-        let ed = crate::ui_tageditor::TagEditor::open(self);
+            gathered
+        };
+        let ed = if gathered.is_empty() {
+            crate::ui_tageditor::TagEditor::open(self)
+        } else {
+            crate::ui_tageditor::TagEditor::open_gathered(self, gathered)
+        };
         self.dlg.tag_editor = Some(ed);
     }
 
@@ -966,34 +960,6 @@ impl App {
     pub fn open_tag_editor_focused(&mut self) {
         let ed = crate::ui_tageditor::TagEditor::open_focused(self);
         self.dlg.tag_editor = Some(ed);
-    }
-
-    /// The folder-tick gather appended rows to the list for the editor's
-    /// sake; when the editor closes they go away again, together with
-    /// their ticks — leftover rows used to stay ticked and silently
-    /// joined a later edit, writing tags onto the wrong release.
-    pub fn close_tag_editor_gather(&mut self) {
-        if self.gathered_paths.is_empty() {
-            return;
-        }
-        let gathered = std::mem::take(&mut self.gathered_paths);
-        let focused_path = self
-            .focused
-            .and_then(|i| self.files.get(i).map(|f| f.path.clone()));
-        let mut files = Vec::with_capacity(self.files.len());
-        let mut checked = Vec::with_capacity(self.checked.len());
-        for (f, c) in self.files.drain(..).zip(self.checked.drain(..)) {
-            if !gathered.contains(&f.path) {
-                files.push(f);
-                checked.push(c);
-            }
-        }
-        self.files = files;
-        self.checked = checked;
-        self.focused = focused_path
-            .and_then(|p| self.files.iter().position(|f| f.path == p))
-            .or(if self.files.is_empty() { None } else { Some(0) });
-        self.selection_anchor = self.focused;
     }
 
     pub fn new() -> Self {
@@ -1080,7 +1046,6 @@ impl App {
             loading: None,
             saving: None,
             pending_saves: std::collections::VecDeque::new(),
-            gathered_paths: std::collections::HashSet::new(),
             expanding: None,
             bar_h: crate::ui_tabs::DEFAULT_BAR_H,
             children_cache: HashMap::new(),
@@ -1446,7 +1411,6 @@ impl App {
         let checked_paths: Vec<PathBuf> = self.checked.iter().enumerate().filter(|(_,c)| **c).filter_map(|(i,_)| old_paths.get(i).cloned()).collect();
         let focused_path = self.focused.and_then(|i| old_paths.get(i).cloned());
         self.files = rows;
-        self.gathered_paths.clear();
         self.checked = self.files.iter().map(|f| checked_paths.contains(&f.path)).collect();
         self.focused = focused_path.and_then(|p| self.files.iter().position(|f| f.path == p)).or(if self.files.is_empty(){None}else{Some(0)});
         self.selection_anchor = self.focused;
@@ -1830,7 +1794,6 @@ impl App {
             self.cache_full = sub;
         }
         self.cache_folder = Some(folder.clone());
-        self.gathered_paths.clear();
         self.files = files;
         self.checked = vec![false; self.files.len()];
         self.focused = if self.files.is_empty() { None } else { Some(0) };
@@ -1945,7 +1908,6 @@ impl App {
             .and_then(|p| self.files.iter().position(|f| f.path == p))
             .or(if self.files.is_empty() { None } else { Some(0) });
         self.selection_anchor = self.focused;
-        self.gathered_paths.clear();
     }
 
     /// Flat view: every music file under the loaded folder, from the
@@ -3884,12 +3846,12 @@ mod tests {
     }
 
     /// The reported misdirect: Edit Selected Tags on a ticked folder
-    /// gathers its files into the list and leaves them ticked after the
-    /// editor closes — the leftovers then silently joined a later edit,
-    /// writing one release's tags onto another's tracks. The gathered
-    /// rows must leave with the editor.
+    /// used to append the folder's files into the visible list, where
+    /// they stayed ticked and silently joined a later edit. Now the
+    /// editor targets the gathered files directly and the list is left
+    /// exactly as it was.
     #[test]
-    fn folder_gather_rows_leave_with_the_editor() {
+    fn folder_gather_leaves_the_list_alone() {
         let _roots = super::roots_test_lock();
         let root = std::env::temp_dir().join("tagrename_gather_test");
         let _ = std::fs::remove_dir_all(&root);
@@ -3908,32 +3870,34 @@ mod tests {
         let base_len = app.files.len();
         assert_eq!(base_len, 2, "the two artist rows");
 
-        // Tick Artist B's folder row and open the editor: its files are
-        // gathered into the list, ticked, and edited.
+        // Tick Artist B's folder row and open the editor: its files
+        // become the editor's targets, the list gains nothing.
         let b = app.files.iter().position(|f| f.is_dir && f.name == "Artist B").unwrap();
         app.checked[b] = true;
         app.open_tag_editor();
         assert!(app.dlg.tag_editor.is_some());
+        assert_eq!(app.files.len(), base_len, "the list gained no rows");
+        assert!(app.checked[b] == false, "the folder tick was consumed");
         let ed = app.dlg.tag_editor.take().unwrap();
-        assert!(ed.paths.iter().all(|p| p.starts_with(root.join("Artist B"))), "the gather targets Artist B");
-        assert!(app.files.len() > base_len, "the gathered rows are in the list");
-        assert!(app.gathered_paths.len() == 2);
+        assert!(ed.gathered, "a gathered session");
+        let mut b_paths: Vec<std::path::PathBuf> =
+            ed.paths.iter().map(|p| p.clone()).collect();
+        b_paths.sort();
+        assert!(b_paths.iter().all(|p| p.starts_with(root.join("Artist B"))), "the targets are Artist B's files");
+        assert_eq!(b_paths.len(), 2);
 
-        // Close the editor: the gathered rows and their ticks leave.
-        app.close_tag_editor_gather();
-        assert_eq!(app.files.len(), base_len, "the gathered rows are gone");
-        assert!(app.checked.iter().all(|c| !*c), "their ticks are gone too");
-
-        // A later editor session for Artist A sees only Artist A's files.
+        // Close; a later session for Artist A sees only A's files.
         let a = app.files.iter().position(|f| f.is_dir && f.name == "Artist A").unwrap();
         app.checked[a] = true;
         app.open_tag_editor();
         let ed = app.dlg.tag_editor.take().unwrap();
         assert!(
             ed.paths.iter().all(|p| p.starts_with(root.join("Artist A"))),
-            "no leftover rows from the earlier edit join this one"
+            "no leftover targets from the earlier session"
         );
-        app.close_tag_editor_gather();
+        assert_eq!(ed.paths.len(), 2);
+        app.dlg.tag_editor = None;
+        assert_eq!(app.files.len(), base_len);
         let _ = std::fs::remove_dir_all(&root);
     }
 
