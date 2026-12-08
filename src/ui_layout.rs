@@ -1275,6 +1275,11 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
     rows_scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
             for r in range {
                 let i = rows[r];
+                // Defence in depth: the list can shrink between the
+                // visible-order computation and this paint.
+                if i >= app.files.len() || i >= app.checked.len() {
+                    continue;
+                }
                 let focused = app.focused == Some(i);
                 let name = if app.hide_extensions {
                     app.files[i].file_stem()
@@ -1458,6 +1463,9 @@ fn file_list_body(app: &mut App, ui: &mut Ui, rows: &[usize], visible: &[ColumnS
                 }
             }
         });
+        // The frame's row painting is done: a queued expand/collapse can
+        // safely rebuild the row list now.
+        app.apply_pending_row_toggle();
 }
 
 /// How far a row is nested under the folder that was opened in the main

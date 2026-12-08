@@ -871,6 +871,14 @@ pub struct App {
     /// Tag writes running in the background, if any.
     pub saving: Option<Saving>,
     /// Save batches waiting while another writes; applied in order.
+    /// A row's expand toggle requested from inside the row-painting
+    /// pass. Expanding or collapsing rebuilds the row list, and the
+    /// paint pass keeps using indices captured before it - mutating
+    /// mid-frame crashed the app (index out of bounds on collapse).
+    /// The click queues the toggle by path; it is applied after the
+    /// frame's row painting.
+    pub pending_row_toggle: Option<PathBuf>,
+
     pending_saves: std::collections::VecDeque<PendingSave>,
 
     /// A folder expansion running in the background, if any.
@@ -1046,6 +1054,7 @@ impl App {
             loading: None,
             saving: None,
             pending_saves: std::collections::VecDeque::new(),
+            pending_row_toggle: None,
             expanding: None,
             bar_h: crate::ui_tabs::DEFAULT_BAR_H,
             children_cache: HashMap::new(),
@@ -1247,8 +1256,26 @@ impl App {
         self.selection_anchor = Some(i);
     }
 
-    pub fn toggle_row_expand(&mut self, i: usize) {
-        let path = self.files[i].path.clone();
+    pub fn queue_row_toggle(&mut self, i: usize) {
+        if let Some(f) = self.files.get(i) {
+            if f.is_dir {
+                self.pending_row_toggle = Some(f.path.clone());
+            }
+        }
+    }
+
+    pub fn apply_pending_row_toggle(&mut self) {
+        let Some(path) = self.pending_row_toggle.take() else { return };
+        if let Some(i) = self
+            .files
+            .iter()
+            .position(|f| f.is_dir && f.path == path)
+        {
+            self.toggle_row_expand(i);
+        }
+    }
+
+    pub fn toggle_row_expand(&mut self, i: usize) {        let path = self.files[i].path.clone();
         if !self.files[i].is_dir { return; }
         // An expansion of this folder is already running; clicking again
         // would queue a duplicate read.
@@ -3763,6 +3790,36 @@ mod tests {
         // Multiple stars behave like the usual glob.
         assert!(filter_match("a hard day's night", "a*day*night"));
         assert!(!filter_match("a hard day's night", "a*night*day"));
+    }
+
+    /// A row toggle clicked inside the paint pass is queued by path and
+    /// only applied when asked - the list cannot change mid-frame.
+    #[test]
+    fn row_toggle_from_paint_is_queued_until_applied() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_toggle_queue_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let album = root.join("Artist/Album [2019]");
+        std::fs::create_dir_all(&album).unwrap();
+        for n in 0..3 {
+            std::fs::write(album.join(format!("0{n} - song.wav")), silent_wav(1)).unwrap();
+        }
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        let base = app.files.len();
+
+        let artist = app.files.iter().position(|f| f.is_dir).unwrap();
+        app.queue_row_toggle(artist);
+        assert!(app.pending_row_toggle.is_some(), "queued by path");
+        assert_eq!(app.files.len(), base, "nothing changed while queued");
+
+        app.apply_pending_row_toggle();
+        assert!(app.pending_row_toggle.is_none());
+        assert!(app.files.len() > base, "the queued toggle applied");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The reported bug: with a column sort active, an album's tracks

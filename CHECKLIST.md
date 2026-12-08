@@ -972,3 +972,26 @@
 - 80 tests pass (new: with a File Name sort the list starts with
   artist/album rows and every album keeps its three tracks beneath it);
   binary installed, tarball repackaged, Windows sources synced.
+
+## Round: the collapse crash found and fixed (2026-12-08)
+
+- Reported: the app crashes when randomly closing albums from an
+  expanded view (repeatable by expanding/collapsing in Search
+  Subfolders view; tends to happen on collapse).
+- The crash logger earned its keep: crash.log held two panics -
+  "index out of bounds" at src/ui_layout.rs:1282 (len 1100 / index
+  1102, and 181 / 198), main thread, both on collapse.
+- Cause: the expand/collapse click handlers ran INSIDE the row-paint
+  pass. A collapse rebuilds the row list (self.files shrinks) while
+  the same frame's paint loop keeps indexing with indices captured
+  before it - out of bounds as soon as enough rows followed the
+  clicked one on screen. That is also why it was random: it needed a
+  collapse with many rows still to paint after it.
+- Fix: the click now queues the toggle by path
+  (pending_row_toggle / queue_row_toggle); the row list is untouched
+  for the rest of the frame, and apply_pending_row_toggle runs right
+  after the paint loop (before the next frame's visible-order
+  computation). Plus a bounds guard in the paint loop as defence in
+  depth.
+- 81 tests pass (new: a queued toggle changes nothing until applied);
+  binary installed, tarball repackaged, Windows sources synced.
