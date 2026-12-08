@@ -14,7 +14,7 @@ use lofty::tag::items::Timestamp;
 use lofty::config::ParseOptions;
 use lofty::id3::v2::{Frame, FrameId, TextInformationFrame};
 use lofty::mpeg::MpegFile;
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagItem};
 use lofty::TextEncoding;
 use std::borrow::Cow;
 
@@ -1285,14 +1285,23 @@ pub fn read_file_opts(path: &Path, keep_cover: bool) -> Option<MusicFile> {
                 .unwrap_or_default()
                 .to_string();
             f.year = t.date().map(|d| d.year.to_string()).unwrap_or_default();
-            // Multi-value TCON frames (several null-separated values, or
-            // duplicate frames) lose every value after the first through
-            // lofty's genre() - read the values from the raw frames instead.
-            f.genre = extras
-                .as_ref()
-                .filter(|e| !e.genre_values.is_empty())
-                .map(|e| e.genre_values.join(";"))
-                .unwrap_or_else(|| t.genre().unwrap_or_default().into_owned());
+            // Multi-value genres: ID3v2 carries them in one TCON frame
+            // (several null-separated values, or duplicate frames), and
+            // Vorbis/MP4/APE carry one item per value - lofty's genre()
+            // keeps only the first, so join every value.
+            f.genre = if let Some(e) = extras.as_ref().filter(|e| !e.genre_values.is_empty()) {
+                e.genre_values.join(";")
+            } else {
+                let all: Vec<String> = t
+                    .get_strings(ItemKey::Genre)
+                    .map(str::to_string)
+                    .collect();
+                if all.is_empty() {
+                    t.genre().unwrap_or_default().into_owned()
+                } else {
+                    all.join(";")
+                }
+            };
             f.comment = t.comment().unwrap_or_default().into_owned();
             f.track = t
                 .get_string(ItemKey::TrackNumber)
@@ -1791,6 +1800,7 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
         let tag = Tag::new(file_type.primary_tag_type());
         let _ = tagged.insert_tag(tag);
     }
+    let file_type = tagged.file_type();
     let tag = match tagged.primary_tag_mut() {
         Some(t) => t,
         None => return Err("no tag to write into".into()),
@@ -1822,7 +1832,29 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
         }
     }
     if has(Field::Genre) {
-        tag.set_genre(fields.genre.clone());
+        let values: Vec<String> = fields
+            .genre
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        match file_type {            // foobar2000's multi-value layout for the tag formats that
+            // carry one value per line/item: one GENRE line (Vorbis
+            // comments) or one ©gen item (MP4) per genre - matching what
+            // the genre pipeline writes. An empty list removes the tag.
+            FileType::Flac | FileType::Opus | FileType::Vorbis | FileType::Speex | FileType::Mp4 => {
+                tag.remove_key(ItemKey::Genre);
+                for v in &values {
+                    // push, not insert: insert replaces same-key items,
+                    // which would leave only the last genre behind.
+                    tag.push(TagItem::new(ItemKey::Genre, ItemValue::Text(v.clone())));
+                }
+            }
+            _ => {
+                tag.set_genre(fields.genre.clone());
+            }
+        }
     }
     if has(Field::Comment) {
         tag.set_comment(fields.comment.clone());
@@ -2876,5 +2908,35 @@ mod expand_repro {
             }
         }
         println!("cycles complete without panic");
+    }
+}
+
+#[cfg(test)]
+mod genre_format_probe {
+    use super::*;
+
+    // TAGRENAME_GENRE_PROBE=<dir with t.flac and t.mp3> cargo test genre_format_probe -- --nocapture
+    #[test]
+    fn probe() {
+        let Some(dir) = std::env::var_os("TAGRENAME_GENRE_PROBE") else { return };
+        for name in ["t.flac", "t.mp3", "t.m4a"] {
+            let p = PathBuf::from(&dir).join(name);
+            if !p.exists() { continue; }
+            let mut fields = read_file(&p).unwrap().fields;
+            fields.set(Field::Genre, "Synth Pop;Dream Pop;Downtempo");
+            save_fields(&p, &fields, &[Field::Genre]).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod genre_read_probe {
+    use super::*;
+    // TAGRENAME_GENRE_READ_PROBE=<flac path> cargo test genre_read_probe -- --nocapture
+    #[test]
+    fn probe() {
+        let Some(p) = std::env::var_os("TAGRENAME_GENRE_READ_PROBE") else { return };
+        let f = read_file(&PathBuf::from(p)).unwrap();
+        println!("APP READS GENRE AS: {:?}", f.fields.genre);
     }
 }

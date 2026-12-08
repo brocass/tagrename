@@ -995,3 +995,26 @@
   depth.
 - 81 tests pass (new: a queued toggle changes nothing until applied);
   binary installed, tarball repackaged, Windows sources synced.
+
+## Round: genre layout confirmed and completed across formats (2026-12-08)
+
+- Question: what layout was chosen so genres align with foobar2000?
+  From the earlier six-variant experiment, the landed convention is:
+  semicolon-joined without spaces everywhere in the UI ("Alpha;Beta");
+  MP3/ID3v2.4 = ONE TCON frame with the values null-separated inside it
+  (the standards-correct multi-value form, variant 01); ID3v2.3 = one
+  ";"-joined value (variant 02). Rejected: "//", "; " with space, two
+  separate TCON frames, and mutagen's "/" join on v2.3.
+- Verified on disk with the app's own save path (env-gated probe test
+  over t.flac / t.mp3 / t.m4a). Found and closed a divergence: the app
+  wrote FLAC/OGG/MP4 genres as ONE semicolon-joined line while the
+  genre pipeline (normalize-genres.py) and foobar2000 write one value
+  per GENRE line / per ©gen item - and the app's read kept only the
+  FIRST of several lines. Now: save writes one item per value for
+  Flac/Opus/Vorbis/Speex/Mp4 (push, not insert - insert replaces
+  same-key items), and the read joins every genre value with ";".
+  Verified: FLAC on disk ['Synth Pop','Dream Pop','Downtempo'], MP4
+  ©gen the same, MP3 TCON one frame three values; the app reads all
+  three formats back as "Synth Pop;Dream Pop;Downtempo".
+- 83 tests pass; binary built (installed on app close); tarball
+  repackaged, Windows sources synced.
