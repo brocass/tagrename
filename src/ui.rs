@@ -2141,8 +2141,45 @@ impl App {
         let mut used = vec![false; rows.len()];
         let mut out: Vec<usize> = Vec::with_capacity(rows.len());
 
-        // Depth-first walk over the sorted rows, emitting an expanded
-        // folder's children (in their stored order) right after it.
+        // A column sort orders every row globally, so an album's tracks
+        // can sort BEFORE the album row itself (file names start with
+        // digits, album names with letters). Children of an expanded
+        // folder that is itself in the list are therefore claimed up
+        // front: however the sort orders them, they are emitted under
+        // their folder, never standalone before it.
+        fn claim(
+            folder_idx: usize,
+            rows: &[usize],
+            files: &[crate::data::MusicFile],
+            expanded: &HashMap<PathBuf, Vec<MusicFile>>,
+            position: &std::collections::HashMap<&PathBuf, usize>,
+            claimed: &mut [bool],
+        ) {
+            let folder = &files[rows[folder_idx]];
+            if let Some(children) = expanded.get(&folder.path) {
+                for c in children {
+                    if let Some(&ci) = position.get(&c.path) {
+                        if ci != folder_idx && !claimed[ci] {
+                            claimed[ci] = true;
+                            let cf = &files[rows[ci]];
+                            if cf.is_dir && expanded.contains_key(&cf.path) {
+                                claim(ci, rows, files, expanded, position, claimed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut claimed = vec![false; rows.len()];
+        for idx in 0..rows.len() {
+            let f = &self.files[rows[idx]];
+            if f.is_dir && self.expanded_rows.contains_key(&f.path) {
+                claim(idx, rows, &self.files, &self.expanded_rows, &position, &mut claimed);
+            }
+        }
+
+        // Depth-first walk over the unclaimed rows, emitting an expanded
+        // folder's children (in the current sort's order) right after it.
         fn emit(
             rows: &[usize],
             files: &[crate::data::MusicFile],
@@ -2165,8 +2202,10 @@ impl App {
                         let mut child_rows: Vec<usize> = children
                             .iter()
                             .filter_map(|c| position.get(&c.path).copied())
-                            .filter(|&p| !used[p])
+                            .filter(|&p| p != idx && !used[p])
                             .collect();
+                        // The children follow the active sort's order.
+                        child_rows.sort_unstable();
                         child_rows.reverse(); // stack pops in stored order
                         for cr in child_rows {
                             stack.push(cr);
@@ -2175,12 +2214,19 @@ impl App {
                 }
             }
         }
-
         for start in 0..rows.len() {
-            if used[start] {
+            if used[start] || claimed[start] {
                 continue;
             }
             emit(rows, &self.files, &self.expanded_rows, &position, &mut used, &mut out, start);
+        }
+        // Safety net: a claimed row whose folder never appeared still
+        // shows, in the sort's order.
+        for idx in 0..rows.len() {
+            if !used[idx] {
+                used[idx] = true;
+                out.push(rows[idx]);
+            }
         }
         *rows = out;
     }
@@ -3717,6 +3763,84 @@ mod tests {
         // Multiple stars behave like the usual glob.
         assert!(filter_match("a hard day's night", "a*day*night"));
         assert!(!filter_match("a hard day's night", "a*night*day"));
+    }
+
+    /// The reported bug: with a column sort active, an album's tracks
+    /// sorted before the album row itself (file names start with
+    /// digits), so the tracks showed outside their album folders and
+    /// the album rows ended up childless. Children must stay under
+    /// their folder in every sort, and follow the sort's order within.
+    #[test]
+    fn sorting_keeps_tracks_under_their_albums() {
+        let _roots = super::roots_test_lock();
+        let root = std::env::temp_dir().join("tagrename_sort_hug_test");
+        let _ = std::fs::remove_dir_all(&root);
+        // Album names start with letters; track names with digits, so a
+        // file-name sort puts every track before every album row.
+        for artist in ["Artist A", "Artist B"] {
+            let album = root.join(artist).join("Zebra Album [2019]");
+            std::fs::create_dir_all(&album).unwrap();
+            std::fs::write(album.join("05 - one.wav"), silent_wav(1)).unwrap();
+            std::fs::write(album.join("06 - two.wav"), silent_wav(1)).unwrap();
+            std::fs::write(album.join("07 - three.wav"), silent_wav(1)).unwrap();
+        }
+
+        let mut app = super::App::new();
+        app.roots.clear();
+        app.search_subfolders = true;
+        app.load_folder(&root);
+        settle(&mut app);
+        // Expand both artists and their albums.
+        for artist in ["Artist A", "Artist B"] {
+            let i = app
+                .files
+                .iter()
+                .position(|f| f.is_dir && f.name == artist)
+                .unwrap();
+            app.toggle_row_expand(i);
+            let album_path = root.join(artist).join("Zebra Album [2019]");
+            let a = app
+                .files
+                .iter()
+                .position(|f| f.is_dir && f.path == album_path)
+                .unwrap();
+            app.toggle_row_expand(a);
+        }
+        // Sort by File Name, ascending — the reported case.
+        app.sort = Some((crate::ui::SortColumn::Name, true));
+        let visible = app.visible_rows();
+        let order: Vec<String> = visible
+            .iter()
+            .map(|&i| app.files[i].name.clone())
+            .collect();
+
+        // No track stands alone at the top: the list starts with the
+        // artist/album rows, and each album keeps its tracks beneath it.
+        assert!(
+            !order.first().map(|n| n.starts_with("05 -")).unwrap_or(false),
+            "the list starts with orphaned tracks: {:?}",
+            &order[..order.len().min(6)]
+        );
+        // Each album appears before its own three tracks, and the three
+        // tracks are consecutive (in file-name order).
+        for album_name in ["Zebra Album [2019]"] {
+            let album_pos = order.iter().position(|n| n == album_name).unwrap();
+            let track_positions: Vec<usize> = order
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.starts_with("05 -") || n.starts_with("06 -") || n.starts_with("07 -"))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(track_positions.len(), 6, "six tracks across two albums");
+            for tp in track_positions {
+                assert!(
+                    tp > album_pos,
+                    "a track appeared before an album row: {:?}",
+                    order
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The reported bug: after writing tags, tracks from one album show

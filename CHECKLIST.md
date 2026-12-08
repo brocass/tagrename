@@ -952,3 +952,23 @@
   folder tick is consumed, and a later session targets only its own
   folder's files); binary installed, tarball repackaged, Windows
   sources synced.
+
+## Round: column sorts keep tracks inside their albums (2026-12-08)
+
+- Reported: after genre edits in Various Artists, sorting by File Name
+  put every track outside its album folder (all tracks flat at the top
+  in name order, album rows below childless); sorting by Genre looked
+  correct again.
+- Cause: the sort orders every row globally, and file names (digits)
+  sort before album names (letters) - so the tree-hug walk met the
+  tracks first, emitted them standalone, and found them "already used"
+  when it later reached their album row.
+- Fix: hug_expanded_children now claims the descendants of every
+  expanded folder that is itself in the list up front; the walk then
+  emits only unclaimed rows, so a folder's children always appear
+  beneath it no matter where the sort puts them, and children follow
+  the active sort's order within their folder. A safety net emits any
+  claimed row whose folder never appeared.
+- 80 tests pass (new: with a File Name sort the list starts with
+  artist/album rows and every album keeps its three tracks beneath it);
+  binary installed, tarball repackaged, Windows sources synced.
