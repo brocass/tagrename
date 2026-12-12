@@ -68,6 +68,12 @@ pub struct TagEditor {
     pub win_gen: u64,
     /// Where the top bar was last dragged to, while it is being dragged.
     pub pos: Option<egui::Pos2>,
+    /// The text field the person last typed in. Save and Prev/Next moves
+    /// to the neighbouring file and puts the cursor back in this field.
+    pub active_field: Option<Field>,
+    /// A field to focus (and select the whole value of) on the next
+    /// frame, after Save and Prev/Next has loaded the neighbouring file.
+    pub focus_after: Option<Field>,
     /// How far the window's layout area runs past the frame it draws, on
     /// the right and the bottom. Measured each frame (windowed only), so the
     /// bar, the fields and the button row all end on the drawn frame's edge.
@@ -146,6 +152,8 @@ impl TagEditor {
             full: false,
             win_gen: next_win_gen(),
             pos: None,
+            active_field: None,
+            focus_after: None,
             slack: egui::vec2(20.0, 5.0),
         }
     }
@@ -190,6 +198,8 @@ impl TagEditor {
             full: false,
             win_gen: next_win_gen(),
             pos: None,
+            active_field: None,
+            focus_after: None,
             slack: egui::vec2(20.0, 5.0),
         }
     }
@@ -219,6 +229,12 @@ fn split_pair(text: &str) -> (String, String) {
         ),
         None => (text.trim().to_string(), String::new()),
     }
+}
+
+/// Stable widget id for a tag-editor field, so Save and Prev/Next can put
+/// the cursor back into the same field on the neighbouring file.
+fn field_widget_id(field: Field) -> egui::Id {
+    egui::Id::new(("tag_editor_field", field.label()))
 }
 
 /// One label + widget row (no tick box — the person asked for none).
@@ -258,6 +274,33 @@ fn field_row(
 ) {
     let label = field.label();
     let active = !ed.multi || ed.enabled.contains(&field);
+
+    // Save and Prev/Next asked this field to take focus again on the
+    // neighbouring file. Put the cursor in it before the widget is drawn,
+    // and select the whole value so typing replaces it.
+    let focus_here = ed.focus_after == Some(field);
+    let focus_text = if focus_here {
+        match field {
+            Field::Track => merged_pair(&ed.values.track, &ed.values.track_total),
+            Field::Disc => merged_pair(&ed.values.disc, &ed.values.disc_total),
+            _ => ed.values.get(field).to_string(),
+        }
+    } else {
+        String::new()
+    };
+    if focus_here && active {
+        let id = field_widget_id(field);
+        ui.memory_mut(|m| m.request_focus(id));
+        // Focus the box before it is drawn and seed its cursor with the
+        // whole value. TextEdit keeps the selection while it has focus,
+        // so typing replaces the old text.
+        let mut state =
+            egui::widgets::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all_str(&focus_text)));
+        state.store(ui.ctx(), id);
+    }
 
     let _single_col_tab = matches!(ed.tab, 1 | 2 | 4);
     let label_w = if ed.tab == 1 {
@@ -339,6 +382,7 @@ fn field_row(
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut edited)
+                            .id(field_widget_id(field))
                             .desired_width(widget_w)
                             .desired_rows(3)
                             .min_size(egui::vec2(widget_w, 56.0))
@@ -363,7 +407,9 @@ fn field_row(
             let mut text = merged_pair(a, b);
             let r = ui.add_sized(
                 [widget_w, 20.0],
-                egui::TextEdit::singleline(&mut text).hint_text(""),
+                egui::TextEdit::singleline(&mut text)
+                    .id(field_widget_id(field))
+                    .hint_text(""),
             );
             if r.changed() {
                 let (v, total) = split_pair(&text);
@@ -390,17 +436,29 @@ fn field_row(
         _ => {
             let r = ui.add_sized(
                 [widget_w, 20.0],
-                egui::TextEdit::singleline(&mut edited).hint_text(""),
+                egui::TextEdit::singleline(&mut edited)
+                    .id(field_widget_id(field))
+                    .hint_text(""),
             );
             if r.changed() {
                 ed.values.set(field, &edited);
+                ed.auto_tick(field);
             }
             Some(r)
         }
         }
     })
     .inner;
-    let _ = resp;
+    if let Some(r) = &resp {
+        if r.has_focus() && !matches!(field, Field::Rating | Field::Compilation) {
+            ed.active_field = Some(field);
+        }
+    }
+    if focus_here {
+        // The request was applied before the box was drawn; drop it so it
+        // cannot steal focus again on later frames.
+        ed.focus_after = None;
+    }
 }
 
 /// Draw the editor window. Returns whether it should stay open: false
@@ -1004,6 +1062,11 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
         }
     }
 
+    // A focus request that no visible field consumed belongs to a field on
+    // another tab (for example Save and Next from the Lyrics tab); drop it
+    // so it cannot steal focus when that tab is opened later.
+    ed.focus_after = None;
+
     // Push the button band to the bottom of the full-size window.
     let spare = bottom - ui.cursor().min.y - BUTTON_ROW_H;
     if spare > 0.0 {
@@ -1040,8 +1103,11 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
             if !ed.gathered
                 && ui.add_enabled(!busy, egui::Button::new("Save and Next")).clicked()
             {
+                let field = ed.active_field;
                 save_current(app, ed);
                 move_focus(app, ed, 1);
+                ed.focus_after = field
+                    .filter(|f| !matches!(f, Field::Rating | Field::Compilation));
             }
             if ui.button("Remove Tag").clicked() {
                 if ed.gathered {
@@ -1084,8 +1150,11 @@ fn body(ui: &mut Ui, app: &mut App, ed: &mut TagEditor, keep: &mut bool, below: 
             if !ed.gathered
                 && ui.add_enabled(!busy, egui::Button::new("Save and Prev")).clicked()
             {
+                let field = ed.active_field;
                 save_current(app, ed);
                 move_focus(app, ed, -1);
+                ed.focus_after = field
+                    .filter(|f| !matches!(f, Field::Rating | Field::Compilation));
             }
         });
         },
@@ -1492,6 +1561,48 @@ mod tests {
         ed.values.set(Field::Genre, "Techno");
         save_current(&mut app, &mut ed);
         assert!(app.dlg.take_results().is_empty(), "no change, no save");
+    }
+
+    /// Clearing a field is a change: Save must queue the empty value so
+    /// the old tag value is removed, not left behind.
+    #[test]
+    fn single_save_writes_an_emptied_field() {
+        let mut app = app_with_rows(["Techno", "Techno", "Techno"]);
+        let mut ed = TagEditor::open(&mut app);
+        ed.multi = false;
+        ed.enabled.clear();
+        ed.values.set(Field::Genre, "");
+        save_current(&mut app, &mut ed);
+        let results = app.dlg.take_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].values, vec![(Field::Genre, String::new())]);
+    }
+
+    /// Save and Next/Prev leaves the cursor in the field that was being
+    /// edited, with the neighbouring file's whole value selected.
+    #[test]
+    fn moving_to_another_file_refocuses_the_same_field_and_selects_it() {
+        let mut app = app_with_rows(["Techno", "Techno", "Techno"]);
+        let mut ed = TagEditor::open(&mut app);
+        ed.multi = false;
+        ed.active_field = Some(Field::Title);
+        ed.focus_after = Some(Field::Title);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                field_row(ui, &mut ed, Field::Title, 360.0);
+            });
+            output.textures_delta.clear();
+        }
+        let id = field_widget_id(Field::Title);
+        assert!(ctx.memory(|m| m.has_focus(id)), "the field keeps focus");
+        let state = egui::widgets::text_edit::TextEditState::load(&ctx, id).expect("state");
+        let range = state.cursor.char_range().expect("whole value selected");
+        let sorted = range.as_sorted_char_range();
+        assert_eq!(
+            (sorted.start.0, sorted.end.0),
+            (0, "Northern Lights".chars().count())
+        );
     }
 
     /// Typing into a field ticks it (with the xx/yy companion of a pair).

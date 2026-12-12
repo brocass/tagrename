@@ -1018,3 +1018,76 @@
   three formats back as "Synth Pop;Dream Pop;Downtempo".
 - 83 tests pass; binary built (installed on app close); tarball
   repackaged, Windows sources synced.
+
+## Round: clearing a tag field saves the blank (2026-12-12)
+
+- Reported: deleting a tag editor field's text did not save the blank;
+  the old value stayed. Only changing it to another value was written.
+- The editor already queued an emptied field (single mode compares the
+  new value with the file's own, multi mode writes ticked fields), so
+  the loss was in the writer: Year only wrote a valid number and did
+  nothing for "", Disc/DiscTotal turned "" into 0, so the old frames
+  survived the save.
+- save_fields now removes the date frame when Year is empty, and removes
+  the disc number/total frames instead of writing 0. The common text
+  fields (Title, Artist, Album, Comment, Genre, Track) already became
+  blanks; a new test covers all of them together on an MP3.
+- The Tag Editor's shared text-field branch now also auto-ticks in
+  multi mode, matching the Comment/Track/Rating branches.
+- Tests: 85 pass (new: clearing_common_fields_writes_blanks and
+  single_save_writes_an_emptied_field). Binary rebuilt and installed
+  (/home/steven/.local/bin/tagrename SHA-256
+  d60aec9241940fa5a8e008df8f85f4e675328c0687d84728e7393d0a3714055e);
+  dist/tagrename-1.1.11-linux-x86_64.tar.gz repackaged (SHA-256
+  aa71c367fe7895f61f13ebaeae5f9d2824a00bcc8e7882992a478d73d3453c99).
+  An already-open app keeps the old inode until restarted.
+
+## Round: Save and Prev/Next keeps editing the same field (2026-12-12)
+
+- Requested: after Save and Next, leave the cursor in the field being
+  edited on the neighbouring file, with its whole value selected so the
+  next keystroke replaces it.
+- TagEditor now remembers the last text field that had focus
+  (active_field). Save and Prev/Next capture it before move_focus loads
+  the neighbouring file and set it as focus_after.
+- Each editor text widget has a stable id (field_widget_id). On the next
+  frame field_row requests focus for the remembered field before drawing
+  it and seeds its TextEditState with CCursorRange::select_all_str, so
+  the full value is selected and typing replaces it. Empty fields get
+  the cursor with no selection. Rating and Compilation are not text
+  boxes, so they are excluded.
+- Same behaviour on Save and Prev as well as Save and Next.
+- Tests: 86 pass (new:
+  moving_to_another_file_refocuses_the_same_field_and_selects_it, which
+  drives field_row over two egui frames and checks both the focus and
+  the selected range). Binary rebuilt and installed
+  (/home/steven/.local/bin/tagrename SHA-256
+  f17a6ac47fe0857a13e1d9ce3044e7d26aaba01b818d98a299c25cd2392ec377);
+  dist/tagrename-1.1.11-linux-x86_64.tar.gz repackaged (SHA-256
+  b238a46d051be9a52fa21abb0974e931e49abc82df332f0fd02993b989f21b69).
+
+## Round: 1.1.12 packages, Windows ZIP and installer (2026-12-12)
+
+- Version bumped to 1.1.12 in Cargo.toml/Cargo.lock, the package
+  READMEs, PKGBUILD, package-windows.bat and tagrename-installer.iss.
+- Linux: cargo test 86/86; package.sh rebuilt
+  dist/tagrename-1.1.12-linux-x86_64.tar.gz (SHA-256
+  13705e0127518f3c194948811b15f800e1b8fad826e79e84fdcfc49a5cb917ed)
+  and installed /home/steven/.local/bin/tagrename (SHA-256
+  3c38869be604c57c3db963bdd77dec97a7d71d921fbcbb2330d60bdaf46eb6bf).
+  The binary contains "Tag:Rename 1.1.12".
+- Windows: the source tree at Z:\tagrename-windows-build was synced to
+  1.1.12 and built in the VM's local C:\trb12 cache with the existing
+  Rust toolchain. Inno Setup compiled the installer successfully.
+  dist/Tag-Rename-1.1.12-windows-x64.zip (SHA-256
+  1074e2eca9bc697a029b4a011326e559c5219f3c1e33b3f6ad2bbba34e2a5af0)
+  and dist/Tag-Rename-1.1.12-setup.exe (SHA-256
+  8608030a93f5dd0ade5c499d9521ba1794f2653a4d4b2f3a95a56cf12ada252d).
+- Installer verified in the VM: copied to C:\trsetup and run silently
+  (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART). It installed
+  Tag-Rename.exe dated 12/12/2026 12:33 at 17,466,368 bytes (the fresh
+  build) and launched the app. The earlier 1.1.8 install was replaced.
+- Artifacts copied to dist/; SHA256SUMS.txt now lists the three 1.1.12
+  files.
+
+

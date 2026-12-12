@@ -1820,7 +1820,11 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
         let _ = tag.insert_text(ItemKey::AlbumArtist, fields.album_artist.clone());
     }
     if has(Field::Year) {
-        if let Ok(year) = fields.year.parse::<u16>() {
+        // An empty year removes the date frame; leaving it untouched kept
+        // the old year after the field was cleared in the editor.
+        if fields.year.trim().is_empty() {
+            tag.remove_date();
+        } else if let Ok(year) = fields.year.parse::<u16>() {
             tag.set_date(Timestamp {
                 year,
                 month: None,
@@ -1882,12 +1886,18 @@ pub fn save_fields(path: &Path, fields: &TagFields, checked: &[Field]) -> Result
         }
     }
     if has(Field::Disc) {
-        let v = leading_number(&fields.disc).unwrap_or(0);
-        tag.set_disk(v);
+        // An empty disc removes the number instead of writing 0, so
+        // clearing the field really leaves it blank.
+        match leading_number(&fields.disc) {
+            Some(v) => tag.set_disk(v),
+            None => tag.remove_disk(),
+        }
     }
     if has(Field::DiscTotal) {
-        let v = leading_number(&fields.disc_total).unwrap_or(0);
-        tag.set_disk_total(v);
+        match leading_number(&fields.disc_total) {
+            Some(v) => tag.set_disk_total(v),
+            None => tag.remove_disk_total(),
+        }
     }
     for (field, key, value) in [
         (Field::Composer, ItemKey::Composer, &fields.composer),
@@ -2529,6 +2539,65 @@ mod track_save_tests {
         assert_eq!(back.mb_release_type, "album");
         assert_eq!(back.mb_album_release_country, "GB");
         assert_eq!(back.mb_work_id, "work-1");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clearing_common_fields_writes_blanks() {
+        let path = std::env::temp_dir().join("tagrename-clear-fields-test.mp3");
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        for _ in 0..400 {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend_from_slice(&[0u8; 413]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let checked = [
+            Field::Title,
+            Field::Artist,
+            Field::Album,
+            Field::Year,
+            Field::Genre,
+            Field::Comment,
+            Field::Track,
+            Field::TrackTotal,
+            Field::Disc,
+            Field::DiscTotal,
+        ];
+        let mut fields = TagFields {
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            year: "2024".into(),
+            genre: "Genre".into(),
+            comment: "Comment".into(),
+            track: "3".into(),
+            track_total: "12".into(),
+            disc: "1".into(),
+            disc_total: "2".into(),
+            ..TagFields::default()
+        };
+        save_fields(&path, &fields, &checked).unwrap();
+        let back = read_file(&path).unwrap().fields;
+        assert_eq!(back.title, "Title");
+        assert_eq!(back.year, "2024");
+        assert_eq!(back.disc, "1");
+
+        for f in checked {
+            fields.set(f, "");
+        }
+        save_fields(&path, &fields, &checked).unwrap();
+        let back = read_file(&path).unwrap().fields;
+        assert_eq!(back.title, "", "title");
+        assert_eq!(back.artist, "", "artist");
+        assert_eq!(back.album, "", "album");
+        assert_eq!(back.year, "", "year");
+        assert_eq!(back.genre, "", "genre");
+        assert_eq!(back.comment, "", "comment");
+        assert_eq!(back.track, "", "track");
+        assert_eq!(back.track_total, "", "track total");
+        assert_eq!(back.disc, "", "disc");
+        assert_eq!(back.disc_total, "", "disc total");
         let _ = std::fs::remove_file(&path);
     }
 }
