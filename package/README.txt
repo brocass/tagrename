@@ -1,4 +1,4 @@
-Tag:Rename 1.1.12 - modern dark edition (Linux, 64-bit)
+Tag:Rename 1.1.13 - modern dark edition (Linux, 64-bit)
 ======================================================
 
 What is in this folder
@@ -28,5 +28,8 @@ Notes
     picker; a custom theme card's pencil opens it for editing or removal.
   - Right-click a music file (or folder) in your file manager and choose
     Tag:Rename under "Open With" to load that file's whole folder.
-  - On Arch-based systems (such as Omarchy) there is also a package file, tagrename-1.1.12-1-x86_64.pkg.tar.zst,
-    installed with:  sudo pacman -U tagrename-1.1.12-1-x86_64.pkg.tar.zst
+  - On Arch-based systems (such as Omarchy) there is also a package file, tagrename-1.1.13-1-x86_64.pkg.tar.zst,
+    installed with:  sudo pacman -U tagrename-1.1.13-1-x86_64.pkg.tar.zst
+  - On Omarchy the installer also adds Tag:Rename's icon templates to the
+    Papercraft and Arcade icon sets under ~/.config/omarchy/icons, so the
+    launcher icon follows the active theme's colours.

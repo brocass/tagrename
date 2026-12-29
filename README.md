@@ -15,6 +15,7 @@ A fast, modern dark/light tag editor and file renamer for music libraries, built
 - **Export tags** to CSV/TEXT/HTML/XML.
 - **Native OS integration**: file/folder pickers and OS file-manager flows where supported.
 - **Linux and Windows packages**.
+- **Omarchy icon themes**: ships Papercraft and Arcade icon templates, drawn by Omarchy in the active theme's colours.
 
 ## Screenshots
 
